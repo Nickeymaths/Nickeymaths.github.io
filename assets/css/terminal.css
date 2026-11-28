@@ -43,13 +43,23 @@ a:hover { text-decoration: underline; }
 
 ::selection { background: var(--green); color: var(--bg); }
 
+/* ---------- photo background (all pages) ---------- */
+body {
+  background:
+    linear-gradient(rgba(11, 15, 12, 0.55), rgba(11, 15, 12, 0.75)),
+    url("../img/background.jpg") center / cover fixed no-repeat,
+    var(--bg);
+}
+
 /* ---------- outer terminal window ---------- */
 .term {
   max-width: 1040px;
   margin: 0 auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--panel);
+  background: rgba(15, 21, 17, 0.82);   /* translucent so the photo shows through */
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(57, 255, 136, 0.04);
   overflow: hidden;
 }
@@ -114,7 +124,7 @@ a:hover { text-decoration: underline; }
 .panel {
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: rgba(11, 15, 12, 0.78);
   padding: 20px;
 }
 
@@ -213,6 +223,7 @@ h2::before { content: "## "; color: var(--dim); }
 
 /* ---------- responsive ---------- */
 @media (max-width: 720px) {
+  body { background-attachment: scroll; }
   body { padding: 12px 8px; font-size: 14px; }
   .term-body { padding: 16px; }
   .nav { gap: 6px; }
