@@ -192,6 +192,11 @@ h2::before { content: "## "; color: var(--dim); }
 .bio ul { margin: 0; padding-left: 0; list-style: none; }
 .bio li::before { content: "› "; color: var(--green); }
 
+/* ---------- visitor map (landing page) ---------- */
+.visitors { margin-top: 24px; }
+.visitor-map { display: flex; justify-content: center; overflow: hidden; }
+.visitor-map img, .visitor-map canvas, .visitor-map iframe { max-width: 100%; height: auto; border-radius: 8px; }
+
 /* ---------- lists (blogs, contact) ---------- */
 .ls { list-style: none; margin: 0; padding: 0; }
 .ls li {
