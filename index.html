@@ -62,20 +62,19 @@
         </div>
       </section>
 
-      <!-- Visitor map -->
-      <section class="panel visitors">
-        <p class="prompt">
-          <span class="user">vinh@pham</span>:<span class="path">~</span>$
-          <span class="cmd">cat visitors.map</span>
-        </p>
-        <div class="visitor-map">
-            <script type="text/javascript" id="mapmyvisitors" src="https://mapmyvisitors.com/map.js?d=L7Ah9nDCg-IG4DHS8rl391wNdzHZbAzK27vIMpBVaus&cl=ffffff&w=a"></script>
-        </div>
-      </section>
 
       <div class="footer">© <span id="y"></span> Vinh Pham </div>
     </div>
   </main>
+
+  <!-- Visitor map: small footnote below the terminal window -->
+  <aside class="visitor-note" aria-label="Visitor map">
+    <div class="visitor-map">
+      <script type="text/javascript" id="mapmyvisitors" src="https://mapmyvisitors.com/map.js?d=L7Ah9nDCg-IG4DHS8rl391wNdzHZbAzK27vIMpBVaus&cl=ffffff&w=a"></script>
+    </div>
+    <p>visitors around the world</p>
+  </aside>
+
   <script>document.getElementById('y').textContent = new Date().getFullYear();</script>
 </body>
 </html>

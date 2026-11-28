@@ -192,10 +192,18 @@ h2::before { content: "## "; color: var(--dim); }
 .bio ul { margin: 0; padding-left: 0; list-style: none; }
 .bio li::before { content: "› "; color: var(--green); }
 
-/* ---------- visitor map (landing page) ---------- */
-.visitors { margin-top: 24px; }
-.visitor-map { display: flex; justify-content: center; overflow: hidden; }
-.visitor-map img, .visitor-map canvas, .visitor-map iframe { max-width: 100%; height: auto; border-radius: 8px; }
+/* ---------- visitor map: small footnote under the window ---------- */
+.visitor-note {
+  width: 260px; max-width: 100%;
+  margin: 20px auto 0;
+  text-align: center;
+  opacity: 0.85;
+  transition: opacity .2s;
+}
+.visitor-note:hover { opacity: 1; }
+.visitor-note p { margin: 6px 0 0; font-size: 11px; color: var(--dim); }
+.visitor-map { width: 100%; overflow: hidden; border-radius: 6px; line-height: 0; }
+.visitor-map img, .visitor-map canvas, .visitor-map iframe { max-width: 100%; height: auto; }
 
 /* ---------- lists (blogs, contact) ---------- */
 .ls { list-style: none; margin: 0; padding: 0; }
