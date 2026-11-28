@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Misc · Vinh Pham</title>
+  <meta name="description" content="Vinh Pham's travels and reading.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/css/terminal.css">
+  <style>
+    .misc-section + .misc-section { margin-top: 28px; }
+    .misc-section .prompt { margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <main class="term">
+    <div class="term-bar">
+      <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+      <span class="title">vinh@pham: ~/misc</span>
+    </div>
+
+    <div class="term-body">
+      <header class="site-header">
+        <a class="brand" href="index.html">vinhpham</a>
+        <nav class="nav">
+          <a href="about.html">About</a>
+          <a href="blogs.html">blogs</a>
+          <a href="misc.html" aria-current="page">misc</a>
+          <a href="contact.html">Contact</a>
+        </nav>
+      </header>
+
+      <div class="panel">
+        <!--
+          Each section is a list. To add an entry, copy an <li> block and put the
+          newest one at the top. Entries marked [placeholder] are examples to replace.
+        -->
+
+        <!-- ================= travel ================= -->
+        <section class="misc-section">
+          <p class="prompt">
+            <span class="user">vinh@pham</span>:<span class="path">~/misc</span>$
+            <span class="cmd">cat travel.log</span>
+          </p>
+          <ul class="ls">
+            <li>
+              <span class="date">YYYY-MM</span>
+              <!-- <span>
+                <span class="accent">[placeholder] Place, Country</span>
+                <span class="desc">one line about the trip</span>
+              </span> -->
+            </li>
+          </ul>
+        </section>
+
+        <!-- ================= reading ================= -->
+        <section class="misc-section">
+          <p class="prompt">
+            <span class="user">vinh@pham</span>:<span class="path">~/misc</span>$
+            <span class="cmd">cat reading.txt</span>
+          </p>
+          <ul class="ls">
+            <li>
+              <span class="key">reading</span>
+              <!-- <span>
+                <span class="hl">[placeholder] Book title</span> <span class="muted">— Author</span>
+                <span class="desc">what you think of it so far</span>
+              </span> -->
+            </li>
+            <li>
+              <span class="key">finished</span>
+              <!-- <span>
+                <span class="hl">[placeholder] Book title</span> <span class="muted">— Author</span>
+                <span class="desc">one-line takeaway</span>
+              </span> -->
+            </li>
+          </ul>
+        </section>
+
+        <p class="prompt" style="margin-top:20px">
+          <span class="user">vinh@pham</span>:<span class="path">~/misc</span>$ <span class="cursor"></span>
+        </p>
+      </div>
+
+      <div class="footer">← <a href="index.html">cd ~</a></div>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,2 +1,68 @@
-<h1>Hi, my name is Vinh, I am currently an inference engineer at Moreh</h1>
-<p>Welcome to my personal website</p>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vinh Pham</title>
+  <meta name="description" content="Vinh Pham — MLSys engineer working on efficient AI and LLM inference.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/css/terminal.css">
+</head>
+<body>
+  <main class="term">
+    <div class="term-bar">
+      <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+      <span class="title">vinh@pham: ~</span>
+    </div>
+
+    <div class="term-body">
+      <header class="site-header">
+        <a class="brand" href="index.html">vinhpham</a>
+        <nav class="nav">
+          <a href="about.html">About</a>
+          <a href="blogs.html">blogs</a>
+          <a href="misc.html">misc</a>
+          <a href="contact.html">Contact</a>
+        </nav>
+      </header>
+
+      <section class="hero">
+        <!-- Image panel -->
+        <div class="panel avatar">
+          <img src="assets/img/profile.png" alt="Photo of Vinh Pham">
+        </div>
+
+        <!-- Bio panel -->
+        <div class="panel bio">
+          <p class="prompt">
+            <span class="user">vinh@pham</span>:<span class="path">~</span>$
+            <span class="cmd">cat bio.txt</span>
+          </p>
+
+          <h1>Hi, I'm Vinh.</h1>
+          <p>
+            An engineer still finding the other half.
+          </p>
+          <p>
+            Fell in love with <span class="hl">efficient AI</span> and working on
+            <span class="hl">LLM inference engines</span>. An ambitious geek, passionate about solving challenging engineering problems.
+          </p>
+          <p>
+            Always happy to hear from anyone who wants to swap ideas on <span class="hl">efficient AI</span>
+            or <span class="hl">AI systems</span>: <a href="contact.html">reach out</a>.
+          </p>
+
+          <p class="prompt" style="margin-top:16px">
+            <span class="user">vinh@pham</span>:<span class="path">~</span>$ <span class="cursor"></span>
+          </p>
+        </div>
+      </section>
+
+      <div class="footer">© <span id="y"></span> Vinh Pham </div>
+    </div>
+  </main>
+  <script>document.getElementById('y').textContent = new Date().getFullYear();</script>
+</body>
+</html>

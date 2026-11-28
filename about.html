@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>About · Vinh Pham</title>
+  <meta name="description" content="Vinh Pham's interests over time, drawn as a Markov chain.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/css/terminal.css">
+  <style>
+    .chain-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    #chain { display: block; width: 100%; min-width: 680px; height: auto; }
+    #chain text { font-family: var(--font); }
+    .node rect { fill: var(--panel-2); stroke-width: 1.5; cursor: pointer; transition: filter .15s; }
+    .node text { font-size: 13px; fill: var(--fg); pointer-events: none; }
+    .node .sub { font-size: 10.5px; fill: var(--dim); }
+    .node:hover rect, .node.active rect { filter: drop-shadow(0 0 6px currentColor); }
+    .node:focus { outline: none; }
+    .node:focus-visible rect { stroke-dasharray: 4 3; }
+    .edge { fill: none; stroke-width: 1.4; opacity: .75; }
+    .edge.dim, .elabel.dim { opacity: .12; }
+    .elabel rect { fill: var(--bg); }
+    .elabel text { font-size: 11px; text-anchor: middle; dominant-baseline: central; }
+    .section-label { font-size: 12px; fill: var(--dim); }
+    .timeline li { grid-template-columns: 150px 1fr; }
+    .warn { color: var(--red); font-size: 12px; }
+    .scroll-hint { display: none; font-size: 12px; color: var(--dim); text-align: right; margin: 0 0 4px; }
+    @media (max-width: 720px) { .timeline li { grid-template-columns: 1fr; } .scroll-hint { display: block; } }
+  </style>
+</head>
+<body>
+  <main class="term">
+    <div class="term-bar">
+      <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+      <span class="title">vinh@pham: ~/about</span>
+    </div>
+
+    <div class="term-body">
+      <header class="site-header">
+        <a class="brand" href="index.html">vinhpham</a>
+        <nav class="nav">
+          <a href="about.html" aria-current="page">About</a>
+          <a href="blogs.html">blogs</a>
+          <a href="misc.html">misc</a>
+          <a href="contact.html">Contact</a>
+        </nav>
+      </header>
+
+      <div class="panel">
+        <p class="prompt">
+          <span class="user">vinh@pham</span>:<span class="path">~/about</span>$
+          <span class="cmd">./markov --interests</span>
+        </p>
+        <p class="muted" style="margin-top:0">
+          What I've been into over time, as a Markov chain: each arrow is the chance my attention
+          moves on to the next topic.
+        </p>
+
+        <p class="scroll-hint">← swipe to see the whole chain →</p>
+        <div class="chain-wrap">
+          <svg id="chain" role="img"
+               aria-label="Markov chain of Vinh Pham's interests over time"></svg>
+        </div>
+        <div id="validation" class="warn" hidden></div>
+      </div>
+
+      <!-- Work experience: newest first. Copy an <li> to add a role. -->
+      <div class="panel" style="margin-top:20px">
+        <p class="prompt"><span class="user">vinh@pham</span>:<span class="path">~/about</span>$ <span class="cmd">cat career.log</span></p>
+        <ul class="ls timeline">
+          <li>
+            <span class="date">Oct 2026 – now</span>
+            <span><span class="hl">MLSys Engineer @ Moreh Vietnam</span></span>
+          </li>
+          <li>
+            <span class="date">2025 – 2026</span>
+            <span><span class="accent">Engineering Resident @ Qualcomm AI Research</span></span>
+          </li>
+          <li>
+            <span class="date">2024 – 2025</span>
+            <span><span class="accent">Software Engineer @ Viettel Cyber Security</span></span>
+          </li>
+          <li>
+            <span class="date">2019 – 2023</span>
+            <span>
+              <span class="accent">University of Engineering and Technology</span>
+              <span class="desc">B.Sc. in Computer Science (Honors), Hanoi</span>
+            </span>
+          </li>
+        </ul>
+        <p class="muted" style="margin:16px 0 0;font-size:13px">
+          full resume → <a href="assets/docs/vinhpham_resume.pdf" target="_blank" rel="noopener">vinhpham_resume.pdf</a>
+        </p>
+      </div>
+
+      <div class="footer">← <a href="index.html">cd ~</a></div>
+    </div>
+  </main>
+
+<script>
+/* =====================================================================
+   EDIT ME — the whole diagram is generated from the lists below.
+
+   VIEW      canvas size (width, height) the x/y coordinates live in
+   SECTIONS  optional captions drawn on the canvas: { x, y, text }
+
+   STATES
+     id      unique short key
+     kind    "interest"
+     now     true for what you're into right now (drawn in cyan)
+     label   text shown in the node
+     period  small line under the label (optional)
+     desc    one-line description (used as the node's tooltip)
+     x, y    centre of the node on the canvas
+     loop    side for the self-loop: "top" (default), "bottom", "left", "right"
+
+   TRANSITIONS
+     { from, to, p } — probability of moving from one state to another.
+     The outgoing probabilities of every state must sum to 1.0;
+     the page shows a warning if they don't. from === to is a self-loop.
+
+   To add a new interest: add a state at the end of the interest row,
+   point the previous "now" state at it, and move `now: true` over.
+   ===================================================================== */
+const VIEW = { w: 920, h: 400 };
+
+const SECTIONS = [];
+
+const STATES = [
+  // row 1 left → right, row 2 right → left
+  { id: "graph",  kind: "interest", label: "Graph algorithms",    x: 105, y: 90,
+    desc: "Where it started: graph algorithms." },
+  { id: "mldl",   kind: "interest", label: "ML/DL algorithms",    x: 340, y: 90,
+    desc: "Machine learning and deep learning algorithms." },
+  { id: "diff",   kind: "interest", label: "Diffusion models",    x: 580, y: 90,
+    desc: "Generative modelling with diffusion models." },
+  { id: "dist",   kind: "interest", label: "Distributed systems", x: 815, y: 90,
+    desc: "How to spread work across many machines." },
+  { id: "quant",  kind: "interest", label: "Quantization",        x: 815, y: 290, loop: "bottom",
+    desc: "Making models smaller and faster with low-bit arithmetic." },
+  { id: "kernel", kind: "interest", label: "GPU kernels",         x: 580, y: 290, loop: "bottom",
+    desc: "Writing and tuning GPU kernels (Triton, CUDA)." },
+  { id: "serve",  kind: "interest", now: true, label: "LLM serving software", x: 330, y: 290, loop: "bottom",
+    desc: "Inference engines that serve LLMs efficiently. What I'm into right now." },
+];
+
+const TRANSITIONS = [
+  // illustrative weights — tune them as you like
+  { from: "graph",  to: "graph",  p: 0.7 }, { from: "graph",  to: "mldl",   p: 0.3 },
+  { from: "mldl",   to: "mldl",   p: 0.7 }, { from: "mldl",   to: "diff",   p: 0.3 },
+  { from: "diff",   to: "diff",   p: 0.7 }, { from: "diff",   to: "dist",   p: 0.3 },
+  { from: "dist",   to: "dist",   p: 0.7 }, { from: "dist",   to: "quant",  p: 0.3 },
+  { from: "quant",  to: "quant",  p: 0.7 }, { from: "quant",  to: "kernel", p: 0.3 },
+  { from: "kernel", to: "kernel", p: 0.7 }, { from: "kernel", to: "serve",  p: 0.3 },
+  { from: "serve",  to: "serve",  p: 1.0 },
+];
+/* ===================================================================== */
+
+(function () {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.getElementById("chain");
+  svg.setAttribute("viewBox", `0 0 ${VIEW.w} ${VIEW.h}`);
+  const KIND_COLOR = { interest: "var(--green)", now: "var(--cyan)" };
+  const colorOf = s => KIND_COLOR[s.now ? "now" : s.kind];
+  const markerOf = s => s.now ? "now" : s.kind;
+  const byId = Object.fromEntries(STATES.map(s => [s.id, s]));
+
+  const el = (tag, attrs = {}, parent = svg) => {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    parent.appendChild(e);
+    return e;
+  };
+
+  // --- validate: outgoing probabilities sum to 1 ---
+  const problems = [];
+  for (const t of TRANSITIONS) {
+    if (!byId[t.from] || !byId[t.to]) problems.push(`unknown state in ${t.from}→${t.to}`);
+  }
+  for (const s of STATES) {
+    const sum = TRANSITIONS.filter(t => t.from === s.id).reduce((a, t) => a + t.p, 0);
+    if (Math.abs(sum - 1) > 1e-6) problems.push(`${s.id} (Σ=${sum.toFixed(2)})`);
+  }
+  const v = document.getElementById("validation");
+  if (problems.length) {
+    v.hidden = false;
+    v.textContent = "⚠ rows not summing to 1: " + problems.join(", ");
+    console.warn("Markov chain problems:", problems);
+  }
+
+  // --- node sizes (monospace: ~7.9px per char at 13px) ---
+  for (const s of STATES) {
+    s.w = Math.max(s.label.length, (s.period || "").length) * 7.9 + 28;
+    s.h = s.period ? 46 : 34;
+  }
+
+  for (const sec of SECTIONS) {
+    el("text", { x: sec.x, y: sec.y, class: "section-label" }).textContent = sec.text;
+  }
+
+  // --- arrow markers, one per colour ---
+  const defs = el("defs");
+  for (const k in KIND_COLOR) {
+    const m = el("marker", { id: "arrow-" + k, viewBox: "0 0 10 10", refX: 9, refY: 5,
+      markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
+    el("path", { d: "M0,0 L10,5 L0,10 z", fill: KIND_COLOR[k] }, m);
+  }
+
+  // point where the ray from the node centre toward (tx,ty) leaves its box
+  function exitPoint(s, tx, ty, pad = 3) {
+    const dx = tx - s.x, dy = ty - s.y;
+    const sx = dx === 0 ? Infinity : (s.w / 2 + pad) / Math.abs(dx);
+    const sy = dy === 0 ? Infinity : (s.h / 2 + pad) / Math.abs(dy);
+    const k = Math.min(sx, sy);
+    return [s.x + dx * k, s.y + dy * k];
+  }
+
+  const edgeLayer = el("g");
+  const labelLayer = el("g");
+  const nodeLayer = el("g");
+  const edges = [];
+
+  for (const t of TRANSITIONS) {
+    const a = byId[t.from], b = byId[t.to];
+    if (!a || !b) continue;
+    const color = colorOf(a);
+    let d, lx, ly;
+
+    if (a === b) {
+      // self-loop on the side given by state.loop (default "top")
+      const side = a.loop || "top";
+      const sgn = side === "top" || side === "left" ? -1 : 1;
+      if (side === "top" || side === "bottom") {
+        const e = a.y + sgn * a.h / 2;
+        d = `M${a.x - 14},${e} C${a.x - 48},${e + sgn * 58} ${a.x + 48},${e + sgn * 58} ${a.x + 14},${e + sgn * 3}`;
+        lx = a.x; ly = e + sgn * 46;
+      } else {
+        const e = a.x + sgn * a.w / 2;
+        d = `M${e},${a.y - 10} C${e + sgn * 58},${a.y - 44} ${e + sgn * 58},${a.y + 44} ${e + sgn * 3},${a.y + 10}`;
+        lx = e + sgn * 46; ly = a.y;
+      }
+    } else {
+      // gentle curve to the left of travel direction so A→B and B→A don't overlap
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+      const bend = 28;
+      const cx = mx + (dy / len) * bend, cy = my - (dx / len) * bend;
+      const [x1, y1] = exitPoint(a, cx, cy, 0);
+      const [x2, y2] = exitPoint(b, cx, cy, 4);
+      d = `M${x1},${y1} Q${cx},${cy} ${x2},${y2}`;
+      lx = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
+      ly = 0.25 * y1 + 0.5 * cy + 0.25 * y2;
+    }
+
+    const path = el("path", { d, class: "edge", stroke: color, "marker-end": `url(#arrow-${markerOf(a)})` }, edgeLayer);
+    const g = el("g", { class: "elabel" }, labelLayer);
+    const txt = t.p === 1 ? "1" : t.p.toFixed(2).replace(/^0/, "");
+    el("rect", { x: lx - txt.length * 3.6 - 4, y: ly - 8, width: txt.length * 7.2 + 8, height: 16, rx: 3 }, g);
+    el("text", { x: lx, y: ly, fill: color }, g).textContent = txt;
+    edges.push({ t, path, label: g });
+  }
+
+  // --- nodes ---
+  const nodeEls = {};
+  for (const s of STATES) {
+    const g = el("g", { class: "node", tabindex: 0, role: "button",
+      "aria-label": `${s.label}${s.period ? ", " + s.period : ""}`, style: `color:${colorOf(s)}` }, nodeLayer);
+    el("rect", { x: s.x - s.w / 2, y: s.y - s.h / 2, width: s.w, height: s.h, rx: 8,
+      stroke: colorOf(s), "stroke-width": s.now ? 2.5 : 1.5 }, g);
+    el("text", { x: s.x, y: s.period ? s.y - 4 : s.y + 4, "text-anchor": "middle" }, g).textContent = s.label;
+    if (s.period) {
+      el("text", { x: s.x, y: s.y + 13, "text-anchor": "middle", class: "sub" }, g).textContent = s.period;
+    }
+    if (s.desc) el("title", {}, g).textContent = s.desc;
+    g.addEventListener("click", () => select(s.id));
+    g.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(s.id); } });
+    nodeEls[s.id] = g;
+  }
+
+  // --- click a topic: highlight its outgoing transitions ---
+  function select(id) {
+    for (const k in nodeEls) nodeEls[k].classList.toggle("active", k === id);
+    for (const e of edges) {
+      const on = e.t.from === id;
+      e.path.classList.toggle("dim", !on);
+      e.label.classList.toggle("dim", !on);
+    }
+  }
+  svg.addEventListener("click", e => {
+    if (e.target === svg) {
+      for (const k in nodeEls) nodeEls[k].classList.remove("active");
+      for (const e2 of edges) { e2.path.classList.remove("dim"); e2.label.classList.remove("dim"); }
+    }
+  });
+
+})();
+</script>
+</body>
+</html>

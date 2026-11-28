@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- ✏️ 1. title + description -->
+  <title>Post template · Vinh Pham</title>
+  <meta name="description" content="A template showing every element a post can use.">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <!-- math: KaTeX -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <!-- code highlighting: highlight.js -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+
+  <link rel="stylesheet" href="../assets/css/post.css">
+  <script defer src="../assets/js/post.js"></script>
+</head>
+<body>
+  <div class="progress"></div>
+
+  <main class="post">
+    <a class="back" href="../blogs.html">← Back to blog</a>
+
+    <header class="post-header">
+      <!-- ✏️ 2. title, subtitle, date -->
+      <h1 class="post-title">How to write a post on this site</h1>
+      <p class="post-subtitle">Every building block a post can use: images, math, code, notes and tables</p>
+      <time class="post-date" datetime="2026-11-29">November 29, 2026</time>
+    </header>
+
+    <!-- ✏️ 3. the body. Delete what you don't need. -->
+    <article class="post-body">
+      <p>
+        Write normal paragraphs with <code>&lt;p&gt;</code>. Use <strong>bold</strong>,
+        <em>italic</em>, <a href="#images">links</a> and <code>inline code</code> as usual.
+      </p>
+
+      <p>This post is structured into four parts:</p>
+      <ol>
+        <li><a href="#images">Images</a>: figures with captions</li>
+        <li><a href="#math">Math</a>: inline and display LaTeX</li>
+        <li><a href="#code">Code</a>: highlighted code blocks</li>
+        <li><a href="#tables">Tables and notes</a>: everything else</li>
+      </ol>
+
+      <h2 id="images">1. Images</h2>
+      <p>
+        Put images in <code>assets/img/posts/</code> and wrap them in a <code>&lt;figure&gt;</code>
+        with a caption.
+      </p>
+      <figure>
+        <img src="../assets/img/posts/example-figure.svg" alt="Diagram of scaled dot-product attention">
+        <figcaption>Figure 1: Scaled dot-product attention</figcaption>
+      </figure>
+
+      <h2 id="math">2. Math</h2>
+      <p>
+        Write LaTeX inline with <code>\( … \)</code>, like \( O(n^2 d) \) for attention cost,
+        or as a display block with <code>$$ … $$</code>:
+      </p>
+      $$
+      \operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right) V
+      $$
+      <p>Aligned equations work too:</p>
+      $$
+      \begin{aligned}
+        x_q &= \operatorname{round}\!\left(\frac{x}{s}\right) + z \\
+        \hat{x} &= s\,(x_q - z)
+      \end{aligned}
+      $$
+
+      <h2 id="code">3. Code</h2>
+      <p>Code blocks are highlighted automatically; set the language with a class:</p>
+<pre><code class="language-python">import torch
+
+def attention(q, k, v):
+    scores = q @ k.transpose(-2, -1) / q.shape[-1] ** 0.5
+    return torch.softmax(scores, dim=-1) @ v</code></pre>
+
+      <div class="note">
+        <p class="note-title">📝 Note:</p>
+        <p>Use a note for side remarks, tips or further reading the reader shouldn't miss.</p>
+      </div>
+
+      <h2 id="tables">4. Tables and notes</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Format</th><th>Bits</th><th>Typical use</th></tr></thead>
+          <tbody>
+            <tr><td>FP16</td><td>16</td><td>baseline inference</td></tr>
+            <tr><td>INT8</td><td>8</td><td>weights + activations</td></tr>
+            <tr><td>INT4</td><td>4</td><td>weight-only</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <blockquote>A blockquote, for quoting a paper or a person.</blockquote>
+
+      <p>Cite sources with numbered references <a href="#ref-1">[1]</a>.</p>
+
+      <hr>
+
+      <h2>References</h2>
+      <ol class="refs">
+        <li id="ref-1">Vaswani et al., <a href="https://arxiv.org/abs/1706.03762">Attention Is All You Need</a>, 2017.</li>
+      </ol>
+    </article>
+  </main>
+
+  <footer class="post-footer">
+    <a href="../blogs.html">← Back to blog</a>
+    <span>© Vinh Pham</span>
+  </footer>
+</body>
+</html>

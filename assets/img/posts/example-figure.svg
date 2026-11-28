@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" font-family="Menlo, Monaco, monospace">
+  <rect width="720" height="300" rx="12" fill="#0f1511"/>
+  <g font-size="15" font-weight="600" text-anchor="middle">
+    <rect x="40" y="60" width="110" height="60" rx="8" fill="#131b16" stroke="#39ff88" stroke-width="2"/>
+    <text x="95" y="96" fill="#39ff88">Q</text>
+    <rect x="40" y="180" width="110" height="60" rx="8" fill="#131b16" stroke="#39ff88" stroke-width="2"/>
+    <text x="95" y="216" fill="#39ff88">K</text>
+    <rect x="250" y="110" width="150" height="80" rx="8" fill="#131b16" stroke="#c9e7cf" stroke-width="2"/>
+    <text x="325" y="145" fill="#c9e7cf">softmax</text>
+    <text x="325" y="168" fill="#6f8f77" font-size="12" font-weight="400">(QKᵀ / √d)</text>
+    <rect x="250" y="230" width="150" height="50" rx="8" fill="#131b16" stroke="#39ff88" stroke-width="2"/>
+    <text x="325" y="260" fill="#39ff88">V</text>
+    <rect x="510" y="110" width="160" height="80" rx="8" fill="#39ff88"/>
+    <text x="590" y="155" fill="#0b0f0c">Attention(Q,K,V)</text>
+  </g>
+  <g stroke="#6f8f77" stroke-width="2" fill="none" marker-end="url(#a)">
+    <path d="M150 90 C 200 90, 210 130, 248 140"/>
+    <path d="M150 210 C 200 210, 210 170, 248 160"/>
+    <path d="M400 150 L 508 150"/>
+    <path d="M400 255 C 460 255, 470 180, 508 170"/>
+  </g>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#6f8f77"/>
+    </marker>
+  </defs>
+  <text x="360" y="32" text-anchor="middle" font-size="13" fill="#6f8f77">Example figure — replace with your own image</text>
+</svg>
