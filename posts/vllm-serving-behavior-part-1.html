@@ -46,7 +46,7 @@
 
     <header class="post-header">
       <h1 class="post-title">Understanding vLLM serving, part 1</h1>
-      <p class="post-subtitle">Five knobs on gpt-oss-120b, and the profiling trail behind each surprise</p>
+      <p class="post-subtitle">Five vLLM flags on gpt-oss-120b, and how I profiled each result I didn't expect</p>
       <time class="post-date" datetime="2026-12-27">December 27, 2026</time>
     </header>
 
@@ -57,10 +57,10 @@
         faster, and then you're stuck.
       </p>
       <p>
-        So I changed the routine. Before each run I wrote down what I expected. When the number
-        disagreed, I profiled until I could explain the gap. This post covers the first five knobs. Most
+        So I changed how I work. Before each run I wrote down what I expected. When the number
+        disagreed, I profiled until I could explain the gap. This post covers the first five flags. Most
         of it is about DP + expert parallelism. That's where my guess was most wrong, and where finding
-        the cause took the most digging.
+        the cause took the longest.
       </p>
 
       <h2 id="setup">Setup</h2>
@@ -74,9 +74,9 @@
       <p>
         One thing helps with reading every table below. vLLM works in steps. A step runs a chunk of
         prompt tokens plus one new token for each running request. So ITL p50 is a plain decode step,
-        and ITL p99 is the step that also had to chew through someone's prefill chunk. TPOT is averaged
-        per request, which hides those stalls. If you only watch TPOT, you'll miss the hiccups your users
-        actually feel.
+        and ITL p99 is the step that also had to process someone's prefill chunk. TPOT is averaged
+        per request, which hides those stalls. If you only watch TPOT, you'll miss the pauses your users
+        actually see.
       </p>
 
       <h2 id="batch">1. How much does one more request cost?</h2>
@@ -95,14 +95,14 @@
       </div>
       <p class="table-caption">Table 1: one MI308X, 8k context, decode only. Per-user speed here is 1 ÷ step time, so it is an upper bound.</p>
       <p>
-        Throughput was still climbing at 512, but per-user speed fell through the floor long before that.
-        At 30 tok/s per user, one GPU fits about 10 streams, and that's the optimistic number. In a real
-        serving run at 8 users, each user got 24–28 tok/s, because prefill steps keep cutting in line.
+        Throughput keeps climbing, but per-user speed drops much faster. At 30 tok/s per user, one GPU fits
+        about 10 streams, and that's optimistic: in a real serving run with 8 users, prefill steps getting
+        in between pulled each user down to 24–28 tok/s.
       </p>
       <p>
-        The jump from 1 to 8 requests puzzled me: 3.4× the step time for 8× the tokens. My guess was the
-        experts. Every new token can pull in experts nobody else in the batch needed, and at small batch
-        the step is mostly reading expert weights. To check, I ran a second server with
+        Why does 8× the tokens cost only 3.4× the time? My guess was the experts. Every new token can pull
+        in experts nobody else in the batch needed, and at small batch the step is mostly reading expert
+        weights. To check, I ran a second server with
         <code>--enable-return-routed-experts</code> and counted distinct experts per layer for real decode
         batches:
       </p>
@@ -165,9 +165,8 @@
       </figure>
       <p>
         The guess was right about the cause and wrong about the size. Real routing is much more
-        concentrated than uniform. A batch of 64 touches 61 experts, not 111, so batching keeps paying
-        off longer than my back-of-envelope said. (Caveat: these are random prompts with greedy
-        decoding, and a few outputs got stuck repeating one token. Real text might spread out more.)
+        concentrated than uniform, so batching keeps paying off longer than my back-of-envelope said.
+        (Caveat: random prompts with greedy decoding. Real text might spread out more.)
       </p>
       <p>Then I profiled the decode step itself (torch profiler, 20 steps):</p>
       <figure>
@@ -301,15 +300,15 @@
         <figcaption>Figure 3: the same stalls on a timeline. Lengths and frequency are measured; the even spacing is mine.</figcaption>
       </figure>
       <p>
-        Prefill throughput tops out at 16k. Going to 32k buys 1.2% and doubles the step. ITL p50 doesn't
-        move, because a decode step holds about 32 tokens, nowhere near any budget. So the budget doesn't
-        remove stalls. It only decides whether you get many short ones or a few long ones. I use 8k–16k.
+        Prefill throughput tops out at 16k; 32k buys almost nothing. ITL p50 doesn't move, because a decode
+        step holds about 32 tokens, nowhere near any budget. So the budget doesn't remove stalls. It only
+        picks many short ones or a few long ones. I use 8k–16k.
       </p>
 
       <h2 id="tp">3. Why doesn't TP4 make batch-1 decode 4× faster?</h2>
       <p>
-        TP4 sped up prefill 3.6×. Decode at batch 1 only went from 8.0 to 5.3 ms. My guess was all-reduce
-        latency, so I profiled both:
+        TP4 sped up prefill 3.6×, but batch-1 decode only 1.5×. My guess was all-reduce latency, so I
+        profiled both:
       </p>
       <div class="table-wrap">
         <table>
@@ -326,34 +325,33 @@
       </div>
       <p class="table-caption">Table 3: kernel time per decode step, rank 0, MI308X.</p>
       <p>
-        All-reduce is 0.42 ms. It's in the way, but it isn't the problem. Across all my MI308X points,
-        communication was 1–7% of the step. The real issue is that every kernel is too small at batch 1.
-        Each GPU reads a quarter of each active expert, and reads that small don't saturate the memory
-        bandwidth. From batch 64 up, MoE and attention scale 3.4–4.2×, and TP4 looks great again.
+        All-reduce costs something, but it isn't the main problem. The real issue is that every kernel is
+        too small at batch 1: each GPU reads a quarter of each active expert, and reads that small don't
+        saturate memory bandwidth. From batch 64 up, MoE and attention scale 3.4–4.2×, and TP4 looks
+        great again.
       </p>
       <p>
-        One upside I hadn't thought about: the weights are a fixed cost per GPU, so splitting them frees
-        a lot of memory. KV cache went from 2.67M tokens at TP1 to 14.85M at TP4, which is 5.6× the room
-        from 4× the GPUs. My rule now is to use TP to hit the latency target and replicas to add
-        throughput.
+        One upside I hadn't thought about: weights are a fixed cost per GPU, so splitting them frees a lot
+        of memory. KV cache went from 2.67M to 14.85M tokens, 5.6× the room from 4× the GPUs. My rule now
+        is TP to hit the latency target, replicas to add throughput.
       </p>
 
       <h2 id="ep">4. Why is DP + EP 2.6× slower than TP4?</h2>
       <p>
-        For a MoE model, expert parallelism sounds like the obvious move. Each GPU keeps 32 of the 128
+        For a MoE model, expert parallelism sounds like the natural choice. Each GPU keeps 32 of the 128
         experts at full width, attention runs data parallel, and nobody all-reduces the whole hidden
         state twice per layer. I ran it against TP4 on the same machine at the same time (GPUs 0–3 vs
         4–7), giving each DP rank a quarter of TP4's batch limits.
       </p>
       <p>
         Prefill came out at <strong>0.38× of TP4</strong>, and decode at about half. That was the
-        opposite of my prediction, so I started digging.
+        opposite of what I expected, so I looked into it.
       </p>
 
       <h3>Is it just the smaller chunk?</h3>
       <p>
-        Each rank only got 4,096 tokens per step against TP4's 16,384, so that was my first suspect. I gave every
-        rank 16,384 and got 0.39×. Not that.
+        Each rank only got a quarter of TP4's token budget, so that was my first suspect. Giving every rank
+        the full budget got 0.39×. So that wasn't it.
       </p>
 
       <h3>Where does a prefill step go?</h3>
@@ -372,22 +370,21 @@
       </div>
       <p class="table-caption">Table 4: kernel time per prefill step, 16,384 tokens in total, 4× MI325X.</p>
       <p>
-        Attention matches, so that's fine. That left two suspects: MoE at 3× and communication at 4–6×.
+        Attention is the same on both, which leaves MoE and communication.
       </p>
 
       <h3>Why is communication higher when TP sends more data?</h3>
       <p>
-        This one bothered me most. An all-reduce is a reduce-scatter plus an all-gather. TP does two
+        This one confused me the most. An all-reduce is a reduce-scatter plus an all-gather. TP does two
         all-reduces per layer, while EP does one all-gather (dispatch) and one reduce-scatter (combine).
-        So TP moves about twice the bytes, and it compresses them to INT4 on top. EP communication should
+        So TP moves about twice the bytes, and it also compresses them to INT4. EP communication should
         be <em>cheaper</em>.
       </p>
       <p>
-        Unless the ranks are waiting. A collective can't finish until the last rank shows up. The ranks
-        with less expert work (ranks 1 and 2) had the most communication time, which fit. But when I
-        subtracted each rank's total lag behind the slowest rank, every rank still had about 105 ms
-        left. That included rank 3, the slowest rank, which by that math never waits. Totals over the
-        step couldn't explain it.
+        Unless the ranks are waiting. A collective can't finish until the last rank shows up, and the ranks
+        with less expert work did have the most communication time. But after subtracting each rank's lag
+        behind the slowest one, every rank still had about 105 ms left, including the slowest rank, which
+        by that math never waits. Totals over the step couldn't explain it.
       </p>
       <p>
         So I went per layer. From each rank's trace I took the end of its last expert GEMM in every MoE
@@ -577,9 +574,8 @@
         <figcaption>Figure 4: per-layer wait for the slowest rank, DP4 + EP, prefill 8k, mean of 9 steps. Hover a cell for the expert time and the wait. TP4 waits 0.01–0.05 ms in every layer.</figcaption>
       </figure>
       <p>
-        That explained it. Rank 3 is the slowest over the whole step, but in 10 of the 36 layers some
-        other rank is slower, so it still waits 43 ms per step. In some layers one rank finishes its
-        experts in 7 ms while the others need 18. Averaged per layer:
+        Now it made sense. Rank 3 is the slowest over the whole step, but in some layers another rank is
+        slower, so rank 3 waits too. Averaged per layer:
       </p>
       <div class="table-wrap">
         <table>
@@ -592,17 +588,16 @@
       </div>
       <p class="table-caption">Table 5: range across the 4 ranks.</p>
       <p>
-        So EP's communication cost is two things. The transfer itself is 2× TP4, since TP4 sends INT4 and
-        EP sends BF16. On top of that, the wait for the slowest rank is as big as the transfer.
+        So EP pays twice: a transfer 2× TP4's (BF16 instead of INT4), and a wait for the slowest rank about as
+        big as the transfer.
       </p>
 
       <h3>Why are the ranks unbalanced?</h3>
       <p>
         Without EPLB, expert <code>e</code> lives on rank <code>e // 32</code>. I replayed the same prompts
-        on a server that returns routed experts, and counted how many tokens landed on each rank. Over
-        a whole request it looks fine: 25%, 23%, 22% and 29.5% of the expert work. But the collective runs
-        per layer, and per layer the busiest rank gets 1.64× the average (up to 2.3×). Every layer waits
-        for its own worst rank, and the per-request averages hide that completely.
+        on a server that returns routed experts and counted tokens per rank. Over a whole request it looks
+        fine (22–30% each). But per layer the busiest rank gets 1.64× the average, up to 2.3×, and every
+        layer waits for its own worst rank.
       </p>
 
       <h3>Why is the same expert work 3× slower?</h3>
@@ -625,7 +620,7 @@
       </div>
       <p class="table-caption">Table 6: one MoE layer (gate_up + down), ms, one MI325X, real weights, rank 0.</p>
       <p>
-        The shape was innocent: columns 2 and 3 are equal. Only the real EP code path is slow, and the
+        The shape wasn't the problem: columns 2 and 3 are equal. Only the real EP code path is slow, and the
         thing it adds is an expert map. With an expert map, the routing metadata stays global, so the
         kernel launches tiles for all 128 experts, and tiles for another rank's experts just return.
         Then <code>xcd_swizzle</code> gives each of the 8 XCDs (the chiplets on an MI325X) one
@@ -780,9 +775,9 @@
       </figure>
       <p>
         A rank's own experts are one contiguous quarter of the list, so all the real work landed on 2 of
-        the 8 XCDs. The other six spent the kernel launching tiles that exit immediately. Turning the
-        swizzle off when an expert map is set (last column of Table 6) makes the EP path as fast as TP4.
-        The output is bitwise identical. I prepared the change as a 7-line patch for AITER.
+        the 8 XCDs while the other six launched tiles that exit immediately. Turning the swizzle off when
+        an expert map is set (last column of Table 6) makes the EP path as fast as TP4, with bitwise
+        identical output. I prepared the change as a 7-line patch for AITER.
       </p>
       <figure>
         <div class="fig-scroll"><svg viewBox="0 0 760 230" width="100%" role="img" aria-label="Prefill throughput for 60 prompts of 8k tokens on 4 MI325X GPUs, four engine configurations" font-family="Monaco, Menlo, JetBrains Mono, monospace">
@@ -820,24 +815,22 @@
       </p>
       <ul>
         <li>
-          <strong>Dummy passes.</strong> At batch 1, the profiler on ranks 1–3 never stopped after 20 steps.
-          They had no requests, but every MoE layer is a collective, so they kept running empty forward
-          passes to take part: 1,866 of them in 17 s. Each one cost 9.1 ms, against 9.6 ms for the real one,
-          and 4.2 ms of that was waiting for rank 0. One user keeps all four GPUs busy.
+          <strong>Dummy passes.</strong> At batch 1, the profiler on ranks 1–3 never stopped. They had no
+          requests, but every MoE layer is a collective, so they kept running empty forward passes (1,866 in
+          17 s), each nearly as expensive as the real one. One user keeps all four GPUs busy.
         </li>
         <li>
-          <strong>DP routing.</strong> I saw this in the DP4 runs without EP, but it hits any DP setup. In one 8 × 64k burst, the router sent 2, 2, 1 and 3 requests to the ranks.
-          Rank 3 got 1.55× the average tokens, and the burst ended when rank 3 did. That run reached 0.73× of
-          TP4; a balanced run reached 0.89×.
+          <strong>DP routing.</strong> Seen in DP4 without EP, but it hits any DP setup. In one 8 × 64k burst
+          the router sent 2, 2, 1 and 3 requests to the ranks, and the burst ended when the busiest rank did:
+          0.73× of TP4, against 0.89× for a balanced run.
         </li>
       </ul>
       <p>
         As a control, I ran DP4 <em>without</em> EP. vLLM then gives each rank a quarter of the width of
-        all 128 experts, the way TP does. Every rank does the same work, the per-layer wait drops to
-        0.02–0.06 ms, and only the BF16 transfer is left (1.33 ms per layer, 1.8× TP4). That engine matches TP4
-        decode at 8k with batch ≥ 256 and reaches 0.88× on prefill. On this box the order is TP4, then DP4,
-        then DP4 + EP. EP will need EPLB and a better all-to-all backend before it can win, and that's
-        for part 2.
+        all 128 experts, the way TP does. Every rank does the same work, the per-layer wait almost
+        disappears, and only the BF16 transfer is left. That engine matches TP4 decode at 8k with large
+        batches and reaches 0.88× on prefill. On this box the order is TP4, then DP4, then DP4 + EP. EP
+        will need EPLB and a better all-to-all backend before it can win, and that's for part 2.
       </p>
 
       <h2 id="block">5. Does KV block size matter?</h2>
