@@ -1,0 +1,898 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Understanding vLLM serving, part 1 · Vinh Pham</title>
+  <meta name="description" content="Profiling gpt-oss-120b on vLLM: batch size, token budget, tensor parallelism, DP + expert parallelism and KV block size, and how I tracked down why DP + EP was 2.6x slower than TP.">
+
+  <link rel="icon" type="image/png" href="../assets/img/icon.png?v=2">
+  <link rel="apple-touch-icon" href="../assets/img/apple-touch-icon.png?v=2">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+
+  <link rel="stylesheet" href="../assets/css/post.css">
+  <script defer src="../assets/js/post.js"></script>
+  <style>
+    .post-body figure { margin: 36px 0; }
+    .post-body figure svg { display: block; max-width: 100%; height: auto; background: #0f1511; border: 1px solid #1e2b22; border-radius: 8px; padding: 14px 10px 6px; box-sizing: border-box; }
+    .fig-scroll { overflow-x: auto; }
+    .fig-scroll svg { min-width: 640px; }
+    .post-body .table-wrap { margin: 24px 0 0; }
+    .post-body table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+    .post-body th, .post-body td { border: 0; border-bottom: 1px solid #1e2b22; padding: 9px 12px; vertical-align: top; }
+    .post-body thead th { background: transparent; color: #8aa892; font-weight: 700; font-size: 12px; border-bottom: 1px solid #3a5242; white-space: nowrap; }
+    .post-body tbody tr:hover td { background: #111a14; }
+    .post-body tbody tr:last-child td { border-bottom: 1px solid #3a5242; }
+    .post-body td.num, .post-body th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .post-body tr.hl td { color: #39ff88; }
+    .post-body tr.sep td { border-top: 1px solid #3a5242; }
+    .post-body .table-caption { font-size: 13px; color: #6f8f77; margin-top: 8px; text-align: center; }
+    .post-body p + ul, .post-body p + ol { margin-top: 10px; }
+    .post-body h3 { margin-top: 36px; }
+  </style>
+</head>
+<body>
+  <div class="progress"></div>
+
+  <main class="post">
+    <a class="back" href="../blogs.html">← Back to blog</a>
+
+    <header class="post-header">
+      <h1 class="post-title">Understanding vLLM serving, part 1</h1>
+      <p class="post-subtitle">Five knobs on gpt-oss-120b, and the profiling trail behind each surprise</p>
+      <time class="post-date" datetime="2026-12-27">December 27, 2026</time>
+    </header>
+
+    <article class="post-body">
+      <p>
+        For a while I tuned vLLM the way most of us do. I copied flags from a GitHub issue, ran a
+        benchmark, and kept whatever looked faster. It works until someone asks <em>why</em> it's
+        faster, and then you're stuck.
+      </p>
+      <p>
+        So I changed the routine. Before each run I wrote down what I expected. When the number
+        disagreed, I profiled until I could explain the gap. This post covers the first five knobs. Most
+        of it is about DP + expert parallelism. That's where my guess was most wrong, and where finding
+        the cause took the most digging.
+      </p>
+
+      <h2 id="setup">Setup</h2>
+      <ul>
+        <li><code>gpt-oss-120b</code> (MXFP4): 36 layers, 128 experts per layer, 4 experts per token.</li>
+        <li>vLLM 0.35.0 on ROCm with AITER kernels. Prefix caching is on and block size is 64 unless I say otherwise.</li>
+        <li>MI308X for sections 1–3 and 5. 4× MI325X for section 4. Absolute numbers aren't comparable across the two.</li>
+        <li>Random-token prompts, fixed output lengths, mostly 8k in / 1k out and 64k in / 1k out.</li>
+        <li>The goal is a chatbot: TTFT under 3 s and at least 30 tok/s per user.</li>
+      </ul>
+      <p>
+        One thing helps with reading every table below. vLLM works in steps. A step runs a chunk of
+        prompt tokens plus one new token for each running request. So ITL p50 is a plain decode step,
+        and ITL p99 is the step that also had to chew through someone's prefill chunk. TPOT is averaged
+        per request, which hides those stalls. If you only watch TPOT, you'll miss the hiccups your users
+        actually feel.
+      </p>
+
+      <h2 id="batch">1. How much does one more request cost?</h2>
+      <p>I started with one GPU, 8k context, and pure decode:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">Batch</th><th class="num">Step time</th><th class="num">Tok/s per GPU</th><th class="num">Tok/s per user</th></tr></thead>
+          <tbody>
+            <tr><td class="num">1</td><td class="num">8.0 ms</td><td class="num">124</td><td class="num">124</td></tr>
+            <tr class="hl"><td class="num">8</td><td class="num">27 ms</td><td class="num">294</td><td class="num">37</td></tr>
+            <tr><td class="num">32</td><td class="num">62 ms</td><td class="num">517</td><td class="num">16</td></tr>
+            <tr><td class="num">256</td><td class="num">192 ms</td><td class="num">1,336</td><td class="num">5</td></tr>
+            <tr><td class="num">512</td><td class="num">310 ms</td><td class="num">1,654</td><td class="num">3</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-caption">Table 1: one MI308X, 8k context, decode only. Per-user speed here is 1 ÷ step time, so it is an upper bound.</p>
+      <p>
+        Throughput was still climbing at 512, but per-user speed fell through the floor long before that.
+        At 30 tok/s per user, one GPU fits about 10 streams, and that's the optimistic number. In a real
+        serving run at 8 users, each user got 24–28 tok/s, because prefill steps keep cutting in line.
+      </p>
+      <p>
+        The jump from 1 to 8 requests puzzled me: 3.4× the step time for 8× the tokens. My guess was the
+        experts. Every new token can pull in experts nobody else in the batch needed, and at small batch
+        the step is mostly reading expert weights. To check, I ran a second server with
+        <code>--enable-return-routed-experts</code> and counted distinct experts per layer for real decode
+        batches:
+      </p>
+      <figure>
+        <div class="fig-scroll"><svg viewBox="0 0 760 330" width="100%" role="img" aria-label="Distinct experts used per MoE layer versus decode batch size, measured against uniform random routing" font-family="Monaco, Menlo, JetBrains Mono, monospace">
+<line x1="64" x2="630" y1="280.0" y2="280.0" stroke="#1e2b22"/>
+<text x="56" y="284.0" fill="#8aa892" font-size="11" text-anchor="end">0</text>
+<line x1="64" x2="630" y1="224.5" y2="224.5" stroke="#1e2b22"/>
+<text x="56" y="228.5" fill="#8aa892" font-size="11" text-anchor="end">32</text>
+<line x1="64" x2="630" y1="169.0" y2="169.0" stroke="#1e2b22"/>
+<text x="56" y="173.0" fill="#8aa892" font-size="11" text-anchor="end">64</text>
+<line x1="64" x2="630" y1="113.5" y2="113.5" stroke="#1e2b22"/>
+<text x="56" y="117.5" fill="#8aa892" font-size="11" text-anchor="end">96</text>
+<line x1="64" x2="630" y1="58.0" y2="58.0" stroke="#1e2b22"/>
+<text x="56" y="62.0" fill="#8aa892" font-size="11" text-anchor="end">128</text>
+<text x="64.0" y="298" fill="#8aa892" font-size="11" text-anchor="middle">1</text>
+<text x="134.8" y="298" fill="#8aa892" font-size="11" text-anchor="middle">2</text>
+<text x="205.5" y="298" fill="#8aa892" font-size="11" text-anchor="middle">4</text>
+<text x="276.2" y="298" fill="#8aa892" font-size="11" text-anchor="middle">8</text>
+<text x="347.0" y="298" fill="#8aa892" font-size="11" text-anchor="middle">16</text>
+<text x="417.8" y="298" fill="#8aa892" font-size="11" text-anchor="middle">32</text>
+<text x="488.5" y="298" fill="#8aa892" font-size="11" text-anchor="middle">64</text>
+<text x="559.2" y="298" fill="#8aa892" font-size="11" text-anchor="middle">128</text>
+<text x="630.0" y="298" fill="#8aa892" font-size="11" text-anchor="middle">256</text>
+<text x="347.0" y="320" fill="#8aa892" font-size="11" text-anchor="middle">decode batch size B (log scale)</text>
+<line x1="64" x2="630" y1="280" y2="280" stroke="#3a5242"/>
+<text x="24" y="42" fill="#8aa892" font-size="11">experts used per layer (of 128)</text>
+<line x1="24" x2="42" y1="10" y2="10" stroke="#338ced" stroke-width="2"/><circle cx="33" cy="10" r="4" fill="#338ced" stroke="#0f1511" stroke-width="2"/>
+<text x="50" y="14" fill="#8aa892" font-size="12">uniform random routing</text>
+<line x1="232.8" x2="250.8" y1="10" y2="10" stroke="#e76624" stroke-width="2"/><circle cx="241.8" cy="10" r="4" fill="#e76624" stroke="#0f1511" stroke-width="2"/>
+<text x="258.8" y="14" fill="#8aa892" font-size="12">measured, median</text>
+<rect x="397.20000000000005" y="4" width="18" height="12" rx="2" fill="#e76624" fill-opacity="0.18"/>
+<text x="423.20000000000005" y="14" fill="#8aa892" font-size="12">measured, p10–p90</text>
+<polygon points="64.0,273.1 134.8,266.1 205.5,254.0 276.2,236.6 347.0,214.1 417.8,186.3 488.5,156.9 559.2,127.4 630.0,101.4 630.0,156.9 559.2,177.7 488.5,198.5 417.8,219.3 347.0,236.6 276.2,250.5 205.5,262.7 134.8,269.6 64.0,273.1" fill="#e76624" fill-opacity="0.12"/>
+<polyline points="64.0,273.1 134.8,266.3 205.5,253.5 276.2,230.2 347.0,191.5 417.8,138.3 488.5,87.1 559.2,61.8 630.0,58.0" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="273.1" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=1: uniform 4 of 128 experts</title></circle>
+<circle cx="134.8" cy="266.3" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=2: uniform 7.9 of 128 experts</title></circle>
+<circle cx="205.5" cy="253.5" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=4: uniform 15.3 of 128 experts</title></circle>
+<circle cx="276.2" cy="230.2" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=8: uniform 28.7 of 128 experts</title></circle>
+<circle cx="347.0" cy="191.5" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=16: uniform 51 of 128 experts</title></circle>
+<circle cx="417.8" cy="138.3" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=32: uniform 81.7 of 128 experts</title></circle>
+<circle cx="488.5" cy="87.1" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=64: uniform 111.2 of 128 experts</title></circle>
+<circle cx="559.2" cy="61.8" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=128: uniform 125.8 of 128 experts</title></circle>
+<circle cx="630.0" cy="58.0" r="4" fill="#338ced" stroke="#0b0f0c" stroke-width="2"><title>B=256: uniform 128 of 128 experts</title></circle>
+<text x="642.0" y="62.0" fill="#c9e7cf" font-size="12">uniform <tspan font-weight="700">128</tspan></text>
+<polyline points="64.0,273.1 134.8,266.1 205.5,257.5 276.2,243.6 347.0,224.5 417.8,200.2 488.5,174.2 559.2,144.7 630.0,118.7" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="273.1" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=1: measured 4 of 128 experts</title></circle>
+<circle cx="134.8" cy="266.1" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=2: measured 8 of 128 experts</title></circle>
+<circle cx="205.5" cy="257.5" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=4: measured 13 of 128 experts</title></circle>
+<circle cx="276.2" cy="243.6" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=8: measured 21 of 128 experts</title></circle>
+<circle cx="347.0" cy="224.5" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=16: measured 32 of 128 experts</title></circle>
+<circle cx="417.8" cy="200.2" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=32: measured 46 of 128 experts</title></circle>
+<circle cx="488.5" cy="174.2" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=64: measured 61 of 128 experts</title></circle>
+<circle cx="559.2" cy="144.7" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=128: measured 78 of 128 experts</title></circle>
+<circle cx="630.0" cy="118.7" r="4" fill="#e76624" stroke="#0b0f0c" stroke-width="2"><title>B=256: measured 93 of 128 experts</title></circle>
+<text x="642.0" y="122.7" fill="#c9e7cf" font-size="12">measured <tspan font-weight="700">93</tspan></text>
+</svg>
+</div>
+        <figcaption>Figure 1: distinct experts touched per layer in one decode step. MI308X, 8k/1k, random prompts, 400 batches × 36 layers per point.</figcaption>
+      </figure>
+      <p>
+        The guess was right about the cause and wrong about the size. Real routing is much more
+        concentrated than uniform. A batch of 64 touches 61 experts, not 111, so batching keeps paying
+        off longer than my back-of-envelope said. (Caveat: these are random prompts with greedy
+        decoding, and a few outputs got stuck repeating one token. Real text might spread out more.)
+      </p>
+      <p>Then I profiled the decode step itself (torch profiler, 20 steps):</p>
+      <figure>
+        <div class="fig-scroll"><svg viewBox="0 0 760 352" width="100%" role="img" aria-label="Share of decode step time spent in attention, MoE and other kernels, by batch size, at 8k and 64k context" font-family="Monaco, Menlo, JetBrains Mono, monospace">
+<rect x="48" y="9" width="10" height="10" rx="2" fill="#338ced"/>
+<text x="64" y="18" fill="#8aa892" font-size="12">Attention</text>
+<rect x="140.60000000000002" y="9" width="10" height="10" rx="2" fill="#e76624"/>
+<text x="156.60000000000002" y="18" fill="#8aa892" font-size="12">MoE experts</text>
+<rect x="248.00000000000003" y="9" width="10" height="10" rx="2" fill="#00a888"/>
+<text x="264.0" y="18" fill="#8aa892" font-size="12">Everything else</text>
+<text x="56.0" y="50" fill="#c9e7cf" font-size="13" font-weight="700">8k context</text>
+<line x1="48" x2="750" y1="292.0" y2="292.0" stroke="#1e2b22" stroke-width="1"/>
+<text x="40" y="296.0" fill="#8aa892" font-size="11" text-anchor="end">0%</text>
+<line x1="48" x2="750" y1="240.0" y2="240.0" stroke="#1e2b22" stroke-width="1"/>
+<text x="40" y="244.0" fill="#8aa892" font-size="11" text-anchor="end">25%</text>
+<line x1="48" x2="750" y1="188.0" y2="188.0" stroke="#1e2b22" stroke-width="1"/>
+<text x="40" y="192.0" fill="#8aa892" font-size="11" text-anchor="end">50%</text>
+<line x1="48" x2="750" y1="136.0" y2="136.0" stroke="#1e2b22" stroke-width="1"/>
+<text x="40" y="140.0" fill="#8aa892" font-size="11" text-anchor="end">75%</text>
+<line x1="48" x2="750" y1="84.0" y2="84.0" stroke="#1e2b22" stroke-width="1"/>
+<text x="40" y="88.0" fill="#8aa892" font-size="11" text-anchor="end">100%</text>
+<path d="M70.6,292.0 L70.6,267.7 Q70.6,267.7 70.6,267.7 L94.6,267.7 Q94.6,267.7 94.6,267.7 L94.6,292.0 Z" fill="#338ced"><title>8k context, B=1: Attention 0.99 ms (12%) of a 8.5 ms step</title></path>
+<path d="M70.6,265.7 L70.6,128.6 Q70.6,128.6 70.6,128.6 L94.6,128.6 Q94.6,128.6 94.6,128.6 L94.6,265.7 Z" fill="#e76624"><title>8k context, B=1: MoE experts 5.67 ms (67%) of a 8.5 ms step</title></path>
+<path d="M70.6,126.6 L70.6,88.0 Q70.6,84.0 74.6,84.0 L90.6,84.0 Q94.6,84.0 94.6,88.0 L94.6,126.6 Z" fill="#00a888"><title>8k context, B=1: Everything else 1.82 ms (21%) of a 8.5 ms step</title></path>
+<text x="82.6" y="76" fill="#8aa892" font-size="11" text-anchor="middle">8ms</text>
+<text x="82.6" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=1</text>
+<path d="M139.8,292.0 L139.8,267.8 Q139.8,267.8 139.8,267.8 L163.8,267.8 Q163.8,267.8 163.8,267.8 L163.8,292.0 Z" fill="#338ced"><title>8k context, B=8: Attention 2.87 ms (12%) of a 24.6 ms step</title></path>
+<path d="M139.8,265.8 L139.8,110.8 Q139.8,110.8 139.8,110.8 L163.8,110.8 Q163.8,110.8 163.8,110.8 L163.8,265.8 Z" fill="#e76624"><title>8k context, B=8: MoE experts 18.60 ms (75%) of a 24.6 ms step</title></path>
+<path d="M139.8,108.8 L139.8,88.0 Q139.8,84.0 143.8,84.0 L159.8,84.0 Q163.8,84.0 163.8,88.0 L163.8,108.8 Z" fill="#00a888"><title>8k context, B=8: Everything else 3.17 ms (13%) of a 24.6 ms step</title></path>
+<text x="151.8" y="76" fill="#8aa892" font-size="11" text-anchor="middle">25ms</text>
+<text x="151.8" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=8</text>
+<path d="M209.0,292.0 L209.0,252.0 Q209.0,252.0 209.0,252.0 L233.0,252.0 Q233.0,252.0 233.0,252.0 L233.0,292.0 Z" fill="#338ced"><title>8k context, B=64: Attention 15.74 ms (19%) of a 81.8 ms step</title></path>
+<path d="M209.0,250.0 L209.0,96.7 Q209.0,96.7 209.0,96.7 L233.0,96.7 Q233.0,96.7 233.0,96.7 L233.0,250.0 Z" fill="#e76624"><title>8k context, B=64: MoE experts 61.13 ms (75%) of a 81.8 ms step</title></path>
+<path d="M209.0,94.7 L209.0,88.0 Q209.0,84.0 213.0,84.0 L229.0,84.0 Q233.0,84.0 233.0,88.0 L233.0,94.7 Z" fill="#00a888"><title>8k context, B=64: Everything else 4.98 ms (6%) of a 81.8 ms step</title></path>
+<text x="221.0" y="76" fill="#8aa892" font-size="11" text-anchor="middle">82ms</text>
+<text x="221.0" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=64</text>
+<path d="M278.2,292.0 L278.2,232.3 Q278.2,232.3 278.2,232.3 L302.2,232.3 Q302.2,232.3 302.2,232.3 L302.2,292.0 Z" fill="#338ced"><title>8k context, B=256: Attention 52.17 ms (29%) of a 181.8 ms step</title></path>
+<path d="M278.2,230.3 L278.2,94.7 Q278.2,94.7 278.2,94.7 L302.2,94.7 Q302.2,94.7 302.2,94.7 L302.2,230.3 Z" fill="#e76624"><title>8k context, B=256: MoE experts 120.29 ms (66%) of a 181.8 ms step</title></path>
+<path d="M278.2,92.7 L278.2,88.0 Q278.2,84.0 282.2,84.0 L298.2,84.0 Q302.2,84.0 302.2,88.0 L302.2,92.7 Z" fill="#00a888"><title>8k context, B=256: Everything else 9.31 ms (5%) of a 181.8 ms step</title></path>
+<text x="290.2" y="76" fill="#8aa892" font-size="11" text-anchor="middle">182ms</text>
+<text x="290.2" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=256</text>
+<path d="M347.4,292.0 L347.4,198.8 Q347.4,198.8 347.4,198.8 L371.4,198.8 Q371.4,198.8 371.4,198.8 L371.4,292.0 Z" fill="#338ced"><title>8k context, B=1024: Attention 199.12 ms (45%) of a 444.6 ms step</title></path>
+<path d="M347.4,196.8 L347.4,96.6 Q347.4,96.6 347.4,96.6 L371.4,96.6 Q371.4,96.6 371.4,96.6 L371.4,196.8 Z" fill="#e76624"><title>8k context, B=1024: MoE experts 218.50 ms (49%) of a 444.6 ms step</title></path>
+<path d="M347.4,94.6 L347.4,88.0 Q347.4,84.0 351.4,84.0 L367.4,84.0 Q371.4,84.0 371.4,88.0 L371.4,94.6 Z" fill="#00a888"><title>8k context, B=1024: Everything else 26.99 ms (6%) of a 444.6 ms step</title></path>
+<text x="359.4" y="76" fill="#8aa892" font-size="11" text-anchor="middle">445ms</text>
+<text x="359.4" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=1024</text>
+<text x="422.0" y="50" fill="#c9e7cf" font-size="13" font-weight="700">64k context</text>
+<path d="M436.6,292.0 L436.6,237.1 Q436.6,237.1 436.6,237.1 L460.6,237.1 Q460.6,237.1 460.6,237.1 L460.6,292.0 Z" fill="#338ced"><title>64k context, B=1: Attention 2.69 ms (26%) of a 10.2 ms step</title></path>
+<path d="M436.6,235.1 L436.6,121.3 Q436.6,121.3 436.6,121.3 L460.6,121.3 Q460.6,121.3 460.6,121.3 L460.6,235.1 Z" fill="#e76624"><title>64k context, B=1: MoE experts 5.68 ms (56%) of a 10.2 ms step</title></path>
+<path d="M436.6,119.3 L436.6,88.0 Q436.6,84.0 440.6,84.0 L456.6,84.0 Q460.6,84.0 460.6,88.0 L460.6,119.3 Z" fill="#00a888"><title>64k context, B=1: Everything else 1.83 ms (18%) of a 10.2 ms step</title></path>
+<text x="448.6" y="76" fill="#8aa892" font-size="11" text-anchor="middle">10ms</text>
+<text x="448.6" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=1</text>
+<path d="M505.8,292.0 L505.8,208.0 Q505.8,208.0 505.8,208.0 L529.8,208.0 Q529.8,208.0 529.8,208.0 L529.8,292.0 Z" fill="#338ced"><title>64k context, B=8: Attention 14.92 ms (40%) of a 37.0 ms step</title></path>
+<path d="M505.8,206.0 L505.8,101.8 Q505.8,101.8 505.8,101.8 L529.8,101.8 Q529.8,101.8 529.8,101.8 L529.8,206.0 Z" fill="#e76624"><title>64k context, B=8: MoE experts 18.87 ms (51%) of a 37.0 ms step</title></path>
+<path d="M505.8,99.8 L505.8,88.0 Q505.8,84.0 509.8,84.0 L525.8,84.0 Q529.8,84.0 529.8,88.0 L529.8,99.8 Z" fill="#00a888"><title>64k context, B=8: Everything else 3.17 ms (9%) of a 37.0 ms step</title></path>
+<text x="517.8" y="76" fill="#8aa892" font-size="11" text-anchor="middle">37ms</text>
+<text x="517.8" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=8</text>
+<path d="M575.0,292.0 L575.0,149.9 Q575.0,149.9 575.0,149.9 L599.0,149.9 Q599.0,149.9 599.0,149.9 L599.0,292.0 Z" fill="#338ced"><title>64k context, B=64: Attention 116.78 ms (68%) of a 170.9 ms step</title></path>
+<path d="M575.0,147.9 L575.0,90.1 Q575.0,90.1 575.0,90.1 L599.0,90.1 Q599.0,90.1 599.0,90.1 L599.0,147.9 Z" fill="#e76624"><title>64k context, B=64: MoE experts 49.17 ms (29%) of a 170.9 ms step</title></path>
+<path d="M575.0,88.1 L575.0,86.0 Q575.0,84.0 577.0,84.0 L597.0,84.0 Q599.0,84.0 599.0,86.0 L599.0,88.1 Z" fill="#00a888"><title>64k context, B=64: Everything else 4.98 ms (3%) of a 170.9 ms step</title></path>
+<text x="587.0" y="76" fill="#8aa892" font-size="11" text-anchor="middle">171ms</text>
+<text x="587.0" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=64</text>
+<path d="M644.2,292.0 L644.2,134.2 Q644.2,134.2 644.2,134.2 L668.2,134.2 Q668.2,134.2 668.2,134.2 L668.2,292.0 Z" fill="#338ced"><title>64k context, B=256: Attention 389.76 ms (76%) of a 513.8 ms step</title></path>
+<path d="M644.2,132.2 L644.2,87.8 Q644.2,87.8 644.2,87.8 L668.2,87.8 Q668.2,87.8 668.2,87.8 L668.2,132.2 Z" fill="#e76624"><title>64k context, B=256: MoE experts 114.79 ms (22%) of a 513.8 ms step</title></path>
+<path d="M644.2,85.8 L644.2,84.9 Q644.2,84.0 645.1,84.0 L667.3,84.0 Q668.2,84.0 668.2,84.9 L668.2,85.8 Z" fill="#00a888"><title>64k context, B=256: Everything else 9.28 ms (2%) of a 513.8 ms step</title></path>
+<text x="656.2" y="76" fill="#8aa892" font-size="11" text-anchor="middle">514ms</text>
+<text x="656.2" y="310" fill="#8aa892" font-size="11" text-anchor="middle">B=256</text>
+<line x1="48" x2="750" y1="292" y2="292" stroke="#3a5242" stroke-width="1"/>
+<text x="48" y="340" fill="#8aa892" font-size="11">Number above each column: decode step time (ms). Hover a segment for its value.</text>
+</svg>
+</div>
+        <figcaption>Figure 2: share of the decode step by kernel group, one MI308X.</figcaption>
+      </figure>
+      <p>
+        At 8k context the experts own the step. At 64k, attention takes over from batch 64 onward.
+        Which kernel to optimize depends on how long your users' prompts are.
+      </p>
+
+      <h2 id="mnbt">2. What does <code>max_num_batched_tokens</code> actually trade?</h2>
+      <p>
+        I expected a bigger token budget to mean faster prefill and a worse p99. Here's what came out:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">Budget</th><th class="num">Prefill tok/s</th><th class="num">ITL p50</th><th class="num">Steps that stall</th><th class="num">Each stall</th></tr></thead>
+          <tbody>
+            <tr><td class="num">4,096</td><td class="num">3,330</td><td class="num">62 ms</td><td class="num">4.5%</td><td class="num">1.3 s</td></tr>
+            <tr><td class="num">8,192</td><td class="num">3,873</td><td class="num">61 ms</td><td class="num">2.3%</td><td class="num">2.1 s</td></tr>
+            <tr class="hl"><td class="num">16,384</td><td class="num">4,339</td><td class="num">63 ms</td><td class="num">1.8%</td><td class="num">2.5 s</td></tr>
+            <tr><td class="num">32,768</td><td class="num">4,392</td><td class="num">–</td><td class="num">–</td><td class="num">–</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-caption">Table 2: one MI308X. Prefill comes from a burst of 8k prompts. The other columns come from an 8k/1k run with 32 users (skipped at 32k when my GPU reservation ran out).</p>
+      <figure>
+        <div class="fig-scroll"><svg viewBox="0 0 760 210" width="100%" role="img" aria-label="Timeline: with a 4k token budget decode stalls are frequent and 1.3 s long; with 16k they are rare and 2.5 s long" font-family="Monaco, Menlo, JetBrains Mono, monospace">
+<line x1="118.0" x2="118.0" y1="24" y2="150" stroke="#1e2b22"/>
+<text x="118.0" y="168" fill="#8aa892" font-size="11" text-anchor="middle">0 s</text>
+<line x1="221.7" x2="221.7" y1="24" y2="150" stroke="#1e2b22"/>
+<text x="221.7" y="168" fill="#8aa892" font-size="11" text-anchor="middle">2 s</text>
+<line x1="325.3" x2="325.3" y1="24" y2="150" stroke="#1e2b22"/>
+<text x="325.3" y="168" fill="#8aa892" font-size="11" text-anchor="middle">4 s</text>
+<line x1="429.0" x2="429.0" y1="24" y2="150" stroke="#1e2b22"/>
+<text x="429.0" y="168" fill="#8aa892" font-size="11" text-anchor="middle">6 s</text>
+<line x1="532.7" x2="532.7" y1="24" y2="150" stroke="#1e2b22"/>
+<text x="532.7" y="168" fill="#8aa892" font-size="11" text-anchor="middle">8 s</text>
+<line x1="636.3" x2="636.3" y1="24" y2="150" stroke="#1e2b22"/>
+<text x="636.3" y="168" fill="#8aa892" font-size="11" text-anchor="middle">10 s</text>
+<line x1="740.0" x2="740.0" y1="24" y2="150" stroke="#1e2b22"/>
+<text x="740.0" y="168" fill="#8aa892" font-size="11" text-anchor="middle">12 s</text>
+<text x="106" y="61" fill="#c9e7cf" font-size="12" text-anchor="end">N = 4,096</text>
+<rect x="118.0" y="50" width="622.0" height="14" rx="3" fill="#00a888" fill-opacity="0.35"/>
+<rect x="149.1" y="44" width="67.4" height="26" rx="4" fill="#e76624"><title>N = 4,096: decode stalled 1.3 s while a prefill chunk runs</title></rect>
+<text x="182.8" y="61" fill="#0b0b0b" font-size="11" font-weight="700" text-anchor="middle">1.3 s</text>
+<rect x="284.8" y="44" width="67.4" height="26" rx="4" fill="#e76624"><title>N = 4,096: decode stalled 1.3 s while a prefill chunk runs</title></rect>
+<rect x="420.6" y="44" width="67.4" height="26" rx="4" fill="#e76624"><title>N = 4,096: decode stalled 1.3 s while a prefill chunk runs</title></rect>
+<rect x="556.3" y="44" width="67.4" height="26" rx="4" fill="#e76624"><title>N = 4,096: decode stalled 1.3 s while a prefill chunk runs</title></rect>
+<rect x="692.1" y="44" width="47.9" height="26" rx="4" fill="#e76624"><title>N = 4,096: decode stalled 1.3 s while a prefill chunk runs</title></rect>
+<text x="106" y="125" fill="#c9e7cf" font-size="12" text-anchor="end">N = 16,384</text>
+<rect x="118.0" y="114" width="622.0" height="14" rx="3" fill="#00a888" fill-opacity="0.35"/>
+<rect x="149.1" y="108" width="130.1" height="26" rx="4" fill="#e76624"><title>N = 16,384: decode stalled 2.5 s while a prefill chunk runs</title></rect>
+<text x="214.2" y="125" fill="#0b0b0b" font-size="11" font-weight="700" text-anchor="middle">2.5 s</text>
+<rect x="452.6" y="108" width="130.1" height="26" rx="4" fill="#e76624"><title>N = 16,384: decode stalled 2.5 s while a prefill chunk runs</title></rect>
+<rect x="118" y="189" width="10" height="10" rx="2" fill="#00a888"/>
+<text x="134" y="198" fill="#8aa892" font-size="12">decode steps (~62 ms each)</text>
+<rect x="336.4" y="189" width="10" height="10" rx="2" fill="#e76624"/>
+<text x="352.4" y="198" fill="#8aa892" font-size="12">step with a prefill chunk: every stream waits</text>
+<text x="118" y="14" fill="#8aa892" font-size="11">schematic, to scale: measured stall length and share of steps</text>
+</svg>
+</div>
+        <figcaption>Figure 3: the same stalls on a timeline. Lengths and frequency are measured; the even spacing is mine.</figcaption>
+      </figure>
+      <p>
+        Prefill throughput tops out at 16k. Going to 32k buys 1.2% and doubles the step. ITL p50 doesn't
+        move, because a decode step holds about 32 tokens, nowhere near any budget. So the budget doesn't
+        remove stalls. It only decides whether you get many short ones or a few long ones. I use 8k–16k.
+      </p>
+
+      <h2 id="tp">3. Why doesn't TP4 make batch-1 decode 4× faster?</h2>
+      <p>
+        TP4 sped up prefill 3.6×. Decode at batch 1 only went from 8.0 to 5.3 ms. My guess was all-reduce
+        latency, so I profiled both:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Batch 1, 8k (ms)</th><th class="num">TP1</th><th class="num">TP4</th><th class="num">Speedup</th></tr></thead>
+          <tbody>
+            <tr><td>MoE experts</td><td class="num">5.67</td><td class="num">3.36</td><td class="num">1.7×</td></tr>
+            <tr><td>Dense GEMMs</td><td class="num">1.32</td><td class="num">0.70</td><td class="num">1.9×</td></tr>
+            <tr><td>Attention</td><td class="num">0.99</td><td class="num">0.75</td><td class="num">1.3×</td></tr>
+            <tr><td>Norms</td><td class="num">0.36</td><td class="num">0.35</td><td class="num">1.0×</td></tr>
+            <tr><td>All-reduce</td><td class="num">–</td><td class="num">0.42</td><td class="num"></td></tr>
+            <tr class="sep"><td>Step</td><td class="num">8.48</td><td class="num">5.80</td><td class="num">1.5×</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-caption">Table 3: kernel time per decode step, rank 0, MI308X.</p>
+      <p>
+        All-reduce is 0.42 ms. It's in the way, but it isn't the problem. Across all my MI308X points,
+        communication was 1–7% of the step. The real issue is that every kernel is too small at batch 1.
+        Each GPU reads a quarter of each active expert, and reads that small don't saturate the memory
+        bandwidth. From batch 64 up, MoE and attention scale 3.4–4.2×, and TP4 looks great again.
+      </p>
+      <p>
+        One upside I hadn't thought about: the weights are a fixed cost per GPU, so splitting them frees
+        a lot of memory. KV cache went from 2.67M tokens at TP1 to 14.85M at TP4, which is 5.6× the room
+        from 4× the GPUs. My rule now is to use TP to hit the latency target and replicas to add
+        throughput.
+      </p>
+
+      <h2 id="ep">4. Why is DP + EP 2.6× slower than TP4?</h2>
+      <p>
+        For a MoE model, expert parallelism sounds like the obvious move. Each GPU keeps 32 of the 128
+        experts at full width, attention runs data parallel, and nobody all-reduces the whole hidden
+        state twice per layer. I ran it against TP4 on the same machine at the same time (GPUs 0–3 vs
+        4–7), giving each DP rank a quarter of TP4's batch limits.
+      </p>
+      <p>
+        Prefill came out at <strong>0.38× of TP4</strong>, and decode at about half. That was the
+        opposite of my prediction, so I started digging.
+      </p>
+
+      <h3>Is it just the smaller chunk?</h3>
+      <p>
+        Each rank only got 4,096 tokens per step against TP4's 16,384, so that was my first suspect. I gave every
+        rank 16,384 and got 0.39×. Not that.
+      </p>
+
+      <h3>Where does a prefill step go?</h3>
+      <p>I profiled 10 full prefill steps on every rank:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Prefill step, 8k (ms)</th><th class="num">MoE</th><th class="num">Communication</th><th class="num">Attention</th><th class="num">Step</th></tr></thead>
+          <tbody>
+            <tr><td>TP4</td><td class="num">198</td><td class="num">28</td><td class="num">20</td><td class="num">265</td></tr>
+            <tr class="sep"><td>DP4 + EP, rank 0</td><td class="num">607</td><td class="num">111</td><td class="num">18</td><td class="num">754</td></tr>
+            <tr><td>DP4 + EP, rank 1</td><td class="num">567</td><td class="num">153</td><td class="num">17</td><td class="num">754</td></tr>
+            <tr><td>DP4 + EP, rank 2</td><td class="num">557</td><td class="num">164</td><td class="num">17</td><td class="num">754</td></tr>
+            <tr><td>DP4 + EP, rank 3</td><td class="num">616</td><td class="num">105</td><td class="num">17</td><td class="num">754</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-caption">Table 4: kernel time per prefill step, 16,384 tokens in total, 4× MI325X.</p>
+      <p>
+        Attention matches, so that's fine. That left two suspects: MoE at 3× and communication at 4–6×.
+      </p>
+
+      <h3>Why is communication higher when TP sends more data?</h3>
+      <p>
+        This one bothered me most. An all-reduce is a reduce-scatter plus an all-gather. TP does two
+        all-reduces per layer, while EP does one all-gather (dispatch) and one reduce-scatter (combine).
+        So TP moves about twice the bytes, and it compresses them to INT4 on top. EP communication should
+        be <em>cheaper</em>.
+      </p>
+      <p>
+        Unless the ranks are waiting. A collective can't finish until the last rank shows up. The ranks
+        with less expert work (ranks 1 and 2) had the most communication time, which fit. But when I
+        subtracted each rank's total lag behind the slowest rank, every rank still had about 105 ms
+        left. That included rank 3, the slowest rank, which by that math never waits. Totals over the
+        step couldn't explain it.
+      </p>
+      <p>
+        So I went per layer. From each rank's trace I took the end of its last expert GEMM in every MoE
+        layer, which is when that rank arrives at the combine. For each layer I then took the last
+        arrival across ranks. Each rank's wait is that last arrival minus its own. Transfer is whatever
+        the reduce-scatter takes after everyone is there.
+      </p>
+      <figure>
+        <div class="fig-scroll"><svg viewBox="0 0 760 214" width="100%" role="img" aria-label="Heatmap of wait time per MoE layer and EP rank during DP4+EP prefill" font-family="Monaco, Menlo, JetBrains Mono, monospace">
+<text x="62" y="14" fill="#8aa892" font-size="11">wait in the combine for the slowest rank, ms per layer</text>
+<rect x="62" y="22" width="12" height="12" rx="2" fill="#1a271e"/>
+<text x="79" y="32" fill="#8aa892" font-size="11">< 0.5</text>
+<rect x="127" y="22" width="12" height="12" rx="2" fill="#0f4a96"/>
+<text x="144" y="32" fill="#8aa892" font-size="11">0.5–1</text>
+<rect x="192" y="22" width="12" height="12" rx="2" fill="#1b64be"/>
+<text x="209" y="32" fill="#8aa892" font-size="11">1–2</text>
+<rect x="243" y="22" width="12" height="12" rx="2" fill="#257de0"/>
+<text x="260" y="32" fill="#8aa892" font-size="11">2–4</text>
+<rect x="294" y="22" width="12" height="12" rx="2" fill="#519ced"/>
+<text x="311" y="32" fill="#8aa892" font-size="11">4–8</text>
+<rect x="345" y="22" width="12" height="12" rx="2" fill="#9dc8f7"/>
+<text x="362" y="32" fill="#8aa892" font-size="11">≥ 8 ms</text>
+<text x="684" y="48" fill="#8aa892" font-size="11">total</text>
+<text x="52" y="71.0" fill="#c9e7cf" font-size="12" text-anchor="end">rank 0</text>
+<rect x="62" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 0, rank 0: experts took 17.8 ms, then waited 0.0 ms</title></rect>
+<rect x="79" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 1, rank 0: experts took 17.3 ms, then waited 0.5 ms</title></rect>
+<rect x="96" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 2, rank 0: experts took 18.6 ms, then waited 0.0 ms</title></rect>
+<rect x="113" y="54" width="15" height="26" rx="2" fill="#257de0"><title>layer 3, rank 0: experts took 15.2 ms, then waited 2.5 ms</title></rect>
+<rect x="130" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 4, rank 0: experts took 18.2 ms, then waited 0.2 ms</title></rect>
+<rect x="147" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 5, rank 0: experts took 17.9 ms, then waited 0.1 ms</title></rect>
+<rect x="164" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 6, rank 0: experts took 18.3 ms, then waited 0.7 ms</title></rect>
+<rect x="181" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 7, rank 0: experts took 18.0 ms, then waited 0.4 ms</title></rect>
+<rect x="198" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 8, rank 0: experts took 17.8 ms, then waited 1.0 ms</title></rect>
+<rect x="215" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 9, rank 0: experts took 17.4 ms, then waited 1.7 ms</title></rect>
+<rect x="232" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 10, rank 0: experts took 17.2 ms, then waited 1.6 ms</title></rect>
+<rect x="249" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 11, rank 0: experts took 17.3 ms, then waited 1.3 ms</title></rect>
+<rect x="266" y="54" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 12, rank 0: experts took 9.0 ms, then waited 9.5 ms</title></rect>
+<rect x="283" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 13, rank 0: experts took 17.9 ms, then waited 0.7 ms</title></rect>
+<rect x="300" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 14, rank 0: experts took 18.1 ms, then waited 0.7 ms</title></rect>
+<rect x="317" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 15, rank 0: experts took 17.0 ms, then waited 1.1 ms</title></rect>
+<rect x="334" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 16, rank 0: experts took 19.6 ms, then waited 0.0 ms</title></rect>
+<rect x="351" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 17, rank 0: experts took 18.0 ms, then waited 1.1 ms</title></rect>
+<rect x="368" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 18, rank 0: experts took 16.4 ms, then waited 0.8 ms</title></rect>
+<rect x="385" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 19, rank 0: experts took 16.1 ms, then waited 1.4 ms</title></rect>
+<rect x="402" y="54" width="15" height="26" rx="2" fill="#257de0"><title>layer 20, rank 0: experts took 16.1 ms, then waited 2.3 ms</title></rect>
+<rect x="419" y="54" width="15" height="26" rx="2" fill="#519ced"><title>layer 21, rank 0: experts took 10.5 ms, then waited 7.7 ms</title></rect>
+<rect x="436" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 22, rank 0: experts took 17.9 ms, then waited 0.7 ms</title></rect>
+<rect x="453" y="54" width="15" height="26" rx="2" fill="#519ced"><title>layer 23, rank 0: experts took 13.1 ms, then waited 6.4 ms</title></rect>
+<rect x="470" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 24, rank 0: experts took 17.2 ms, then waited 0.1 ms</title></rect>
+<rect x="487" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 25, rank 0: experts took 17.0 ms, then waited 0.2 ms</title></rect>
+<rect x="504" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 26, rank 0: experts took 17.4 ms, then waited 0.0 ms</title></rect>
+<rect x="521" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 27, rank 0: experts took 17.1 ms, then waited 0.6 ms</title></rect>
+<rect x="538" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 28, rank 0: experts took 17.3 ms, then waited 1.0 ms</title></rect>
+<rect x="555" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 29, rank 0: experts took 18.6 ms, then waited 0.0 ms</title></rect>
+<rect x="572" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 30, rank 0: experts took 16.8 ms, then waited 1.1 ms</title></rect>
+<rect x="589" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 31, rank 0: experts took 16.8 ms, then waited 1.5 ms</title></rect>
+<rect x="606" y="54" width="15" height="26" rx="2" fill="#1a271e"><title>layer 32, rank 0: experts took 18.1 ms, then waited 0.0 ms</title></rect>
+<rect x="623" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 33, rank 0: experts took 16.1 ms, then waited 1.9 ms</title></rect>
+<rect x="640" y="54" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 34, rank 0: experts took 16.9 ms, then waited 0.8 ms</title></rect>
+<rect x="657" y="54" width="15" height="26" rx="2" fill="#1b64be"><title>layer 35, rank 0: experts took 16.3 ms, then waited 1.4 ms</title></rect>
+<text x="684" y="71.0" fill="#c9e7cf" font-size="12">51 ms</text>
+<text x="52" y="99.0" fill="#c9e7cf" font-size="12" text-anchor="end">rank 1</text>
+<rect x="62" y="82" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 0, rank 1: experts took 9.4 ms, then waited 8.4 ms</title></rect>
+<rect x="79" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 1, rank 1: experts took 17.4 ms, then waited 0.4 ms</title></rect>
+<rect x="96" y="82" width="15" height="26" rx="2" fill="#1b64be"><title>layer 2, rank 1: experts took 17.6 ms, then waited 1.0 ms</title></rect>
+<rect x="113" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 3, rank 1: experts took 17.1 ms, then waited 0.7 ms</title></rect>
+<rect x="130" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 4, rank 1: experts took 17.9 ms, then waited 0.6 ms</title></rect>
+<rect x="147" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 5, rank 1: experts took 17.2 ms, then waited 0.9 ms</title></rect>
+<rect x="164" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 6, rank 1: experts took 18.9 ms, then waited 0.0 ms</title></rect>
+<rect x="181" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 7, rank 1: experts took 18.3 ms, then waited 0.1 ms</title></rect>
+<rect x="198" y="82" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 8, rank 1: experts took 7.0 ms, then waited 11.8 ms</title></rect>
+<rect x="215" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 9, rank 1: experts took 19.1 ms, then waited 0.0 ms</title></rect>
+<rect x="232" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 10, rank 1: experts took 17.8 ms, then waited 0.9 ms</title></rect>
+<rect x="249" y="82" width="15" height="26" rx="2" fill="#519ced"><title>layer 11, rank 1: experts took 10.9 ms, then waited 7.7 ms</title></rect>
+<rect x="266" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 12, rank 1: experts took 18.0 ms, then waited 0.6 ms</title></rect>
+<rect x="283" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 13, rank 1: experts took 18.6 ms, then waited 0.1 ms</title></rect>
+<rect x="300" y="82" width="15" height="26" rx="2" fill="#519ced"><title>layer 14, rank 1: experts took 12.1 ms, then waited 6.8 ms</title></rect>
+<rect x="317" y="82" width="15" height="26" rx="2" fill="#257de0"><title>layer 15, rank 1: experts took 14.4 ms, then waited 3.9 ms</title></rect>
+<rect x="334" y="82" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 16, rank 1: experts took 9.9 ms, then waited 9.7 ms</title></rect>
+<rect x="351" y="82" width="15" height="26" rx="2" fill="#257de0"><title>layer 17, rank 1: experts took 17.1 ms, then waited 2.0 ms</title></rect>
+<rect x="368" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 18, rank 1: experts took 16.8 ms, then waited 0.4 ms</title></rect>
+<rect x="385" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 19, rank 1: experts took 17.5 ms, then waited 0.0 ms</title></rect>
+<rect x="402" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 20, rank 1: experts took 17.8 ms, then waited 0.6 ms</title></rect>
+<rect x="419" y="82" width="15" height="26" rx="2" fill="#1b64be"><title>layer 21, rank 1: experts took 17.0 ms, then waited 1.2 ms</title></rect>
+<rect x="436" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 22, rank 1: experts took 18.6 ms, then waited 0.0 ms</title></rect>
+<rect x="453" y="82" width="15" height="26" rx="2" fill="#1b64be"><title>layer 23, rank 1: experts took 18.2 ms, then waited 1.3 ms</title></rect>
+<rect x="470" y="82" width="15" height="26" rx="2" fill="#519ced"><title>layer 24, rank 1: experts took 11.1 ms, then waited 6.3 ms</title></rect>
+<rect x="487" y="82" width="15" height="26" rx="2" fill="#257de0"><title>layer 25, rank 1: experts took 14.9 ms, then waited 2.3 ms</title></rect>
+<rect x="504" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 26, rank 1: experts took 16.8 ms, then waited 0.7 ms</title></rect>
+<rect x="521" y="82" width="15" height="26" rx="2" fill="#1a271e"><title>layer 27, rank 1: experts took 17.5 ms, then waited 0.2 ms</title></rect>
+<rect x="538" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 28, rank 1: experts took 17.7 ms, then waited 0.7 ms</title></rect>
+<rect x="555" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 29, rank 1: experts took 17.6 ms, then waited 1.0 ms</title></rect>
+<rect x="572" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 30, rank 1: experts took 17.4 ms, then waited 0.5 ms</title></rect>
+<rect x="589" y="82" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 31, rank 1: experts took 6.9 ms, then waited 11.4 ms</title></rect>
+<rect x="606" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 32, rank 1: experts took 17.2 ms, then waited 0.9 ms</title></rect>
+<rect x="623" y="82" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 33, rank 1: experts took 17.1 ms, then waited 0.8 ms</title></rect>
+<rect x="640" y="82" width="15" height="26" rx="2" fill="#519ced"><title>layer 34, rank 1: experts took 12.2 ms, then waited 5.6 ms</title></rect>
+<rect x="657" y="82" width="15" height="26" rx="2" fill="#257de0"><title>layer 35, rank 1: experts took 15.5 ms, then waited 2.2 ms</title></rect>
+<text x="684" y="99.0" fill="#c9e7cf" font-size="12">91 ms</text>
+<text x="52" y="127.0" fill="#c9e7cf" font-size="12" text-anchor="end">rank 2</text>
+<rect x="62" y="110" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 0, rank 2: experts took 17.2 ms, then waited 0.6 ms</title></rect>
+<rect x="79" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 1, rank 2: experts took 17.5 ms, then waited 0.3 ms</title></rect>
+<rect x="96" y="110" width="15" height="26" rx="2" fill="#1b64be"><title>layer 2, rank 2: experts took 17.5 ms, then waited 1.1 ms</title></rect>
+<rect x="113" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 3, rank 2: experts took 17.3 ms, then waited 0.3 ms</title></rect>
+<rect x="130" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 4, rank 2: experts took 17.9 ms, then waited 0.5 ms</title></rect>
+<rect x="147" y="110" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 5, rank 2: experts took 17.2 ms, then waited 0.8 ms</title></rect>
+<rect x="164" y="110" width="15" height="26" rx="2" fill="#1b64be"><title>layer 6, rank 2: experts took 17.8 ms, then waited 1.2 ms</title></rect>
+<rect x="181" y="110" width="15" height="26" rx="2" fill="#519ced"><title>layer 7, rank 2: experts took 11.1 ms, then waited 7.2 ms</title></rect>
+<rect x="198" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 8, rank 2: experts took 18.8 ms, then waited 0.0 ms</title></rect>
+<rect x="215" y="110" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 9, rank 2: experts took 10.5 ms, then waited 8.6 ms</title></rect>
+<rect x="232" y="110" width="15" height="26" rx="2" fill="#1b64be"><title>layer 10, rank 2: experts took 17.0 ms, then waited 1.6 ms</title></rect>
+<rect x="249" y="110" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 11, rank 2: experts took 17.6 ms, then waited 1.0 ms</title></rect>
+<rect x="266" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 12, rank 2: experts took 18.1 ms, then waited 0.5 ms</title></rect>
+<rect x="283" y="110" width="15" height="26" rx="2" fill="#519ced"><title>layer 13, rank 2: experts took 10.7 ms, then waited 7.9 ms</title></rect>
+<rect x="300" y="110" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 14, rank 2: experts took 7.4 ms, then waited 11.4 ms</title></rect>
+<rect x="317" y="110" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 15, rank 2: experts took 17.6 ms, then waited 0.6 ms</title></rect>
+<rect x="334" y="110" width="15" height="26" rx="2" fill="#257de0"><title>layer 16, rank 2: experts took 17.1 ms, then waited 2.5 ms</title></rect>
+<rect x="351" y="110" width="15" height="26" rx="2" fill="#519ced"><title>layer 17, rank 2: experts took 13.6 ms, then waited 5.5 ms</title></rect>
+<rect x="368" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 18, rank 2: experts took 17.2 ms, then waited 0.0 ms</title></rect>
+<rect x="385" y="110" width="15" height="26" rx="2" fill="#1b64be"><title>layer 19, rank 2: experts took 16.2 ms, then waited 1.3 ms</title></rect>
+<rect x="402" y="110" width="15" height="26" rx="2" fill="#519ced"><title>layer 20, rank 2: experts took 11.9 ms, then waited 6.5 ms</title></rect>
+<rect x="419" y="110" width="15" height="26" rx="2" fill="#1b64be"><title>layer 21, rank 2: experts took 17.2 ms, then waited 1.0 ms</title></rect>
+<rect x="436" y="110" width="15" height="26" rx="2" fill="#1b64be"><title>layer 22, rank 2: experts took 17.1 ms, then waited 1.5 ms</title></rect>
+<rect x="453" y="110" width="15" height="26" rx="2" fill="#257de0"><title>layer 23, rank 2: experts took 17.4 ms, then waited 2.1 ms</title></rect>
+<rect x="470" y="110" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 24, rank 2: experts took 16.8 ms, then waited 0.5 ms</title></rect>
+<rect x="487" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 25, rank 2: experts took 17.1 ms, then waited 0.1 ms</title></rect>
+<rect x="504" y="110" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 26, rank 2: experts took 16.5 ms, then waited 1.0 ms</title></rect>
+<rect x="521" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 27, rank 2: experts took 17.6 ms, then waited 0.2 ms</title></rect>
+<rect x="538" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 28, rank 2: experts took 18.3 ms, then waited 0.0 ms</title></rect>
+<rect x="555" y="110" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 29, rank 2: experts took 9.4 ms, then waited 9.2 ms</title></rect>
+<rect x="572" y="110" width="15" height="26" rx="2" fill="#519ced"><title>layer 30, rank 2: experts took 12.0 ms, then waited 5.9 ms</title></rect>
+<rect x="589" y="110" width="15" height="26" rx="2" fill="#1b64be"><title>layer 31, rank 2: experts took 17.1 ms, then waited 1.2 ms</title></rect>
+<rect x="606" y="110" width="15" height="26" rx="2" fill="#1b64be"><title>layer 32, rank 2: experts took 16.3 ms, then waited 1.8 ms</title></rect>
+<rect x="623" y="110" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 33, rank 2: experts took 6.4 ms, then waited 11.6 ms</title></rect>
+<rect x="640" y="110" width="15" height="26" rx="2" fill="#1a271e"><title>layer 34, rank 2: experts took 17.6 ms, then waited 0.2 ms</title></rect>
+<rect x="657" y="110" width="15" height="26" rx="2" fill="#519ced"><title>layer 35, rank 2: experts took 11.3 ms, then waited 6.4 ms</title></rect>
+<text x="684" y="127.0" fill="#c9e7cf" font-size="12">102 ms</text>
+<text x="52" y="155.0" fill="#c9e7cf" font-size="12" text-anchor="end">rank 3</text>
+<rect x="62" y="138" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 0, rank 3: experts took 17.3 ms, then waited 0.5 ms</title></rect>
+<rect x="79" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 1, rank 3: experts took 17.8 ms, then waited 0.1 ms</title></rect>
+<rect x="96" y="138" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 2, rank 3: experts took 17.7 ms, then waited 0.9 ms</title></rect>
+<rect x="113" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 3, rank 3: experts took 17.7 ms, then waited 0.0 ms</title></rect>
+<rect x="130" y="138" width="15" height="26" rx="2" fill="#257de0"><title>layer 4, rank 3: experts took 15.2 ms, then waited 3.2 ms</title></rect>
+<rect x="147" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 5, rank 3: experts took 17.8 ms, then waited 0.3 ms</title></rect>
+<rect x="164" y="138" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 6, rank 3: experts took 18.2 ms, then waited 0.7 ms</title></rect>
+<rect x="181" y="138" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 7, rank 3: experts took 17.8 ms, then waited 0.5 ms</title></rect>
+<rect x="198" y="138" width="15" height="26" rx="2" fill="#1b64be"><title>layer 8, rank 3: experts took 16.9 ms, then waited 1.9 ms</title></rect>
+<rect x="215" y="138" width="15" height="26" rx="2" fill="#1b64be"><title>layer 9, rank 3: experts took 17.3 ms, then waited 1.8 ms</title></rect>
+<rect x="232" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 10, rank 3: experts took 18.6 ms, then waited 0.2 ms</title></rect>
+<rect x="249" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 11, rank 3: experts took 18.6 ms, then waited 0.0 ms</title></rect>
+<rect x="266" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 12, rank 3: experts took 18.1 ms, then waited 0.5 ms</title></rect>
+<rect x="283" y="138" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 13, rank 3: experts took 7.0 ms, then waited 11.7 ms</title></rect>
+<rect x="300" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 14, rank 3: experts took 18.4 ms, then waited 0.4 ms</title></rect>
+<rect x="317" y="138" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 15, rank 3: experts took 17.7 ms, then waited 0.6 ms</title></rect>
+<rect x="334" y="138" width="15" height="26" rx="2" fill="#257de0"><title>layer 16, rank 3: experts took 16.7 ms, then waited 2.9 ms</title></rect>
+<rect x="351" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 17, rank 3: experts took 18.8 ms, then waited 0.4 ms</title></rect>
+<rect x="368" y="138" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 18, rank 3: experts took 16.4 ms, then waited 0.8 ms</title></rect>
+<rect x="385" y="138" width="15" height="26" rx="2" fill="#1b64be"><title>layer 19, rank 3: experts took 16.4 ms, then waited 1.0 ms</title></rect>
+<rect x="402" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 20, rank 3: experts took 18.4 ms, then waited 0.0 ms</title></rect>
+<rect x="419" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 21, rank 3: experts took 18.2 ms, then waited 0.0 ms</title></rect>
+<rect x="436" y="138" width="15" height="26" rx="2" fill="#9dc8f7"><title>layer 22, rank 3: experts took 9.6 ms, then waited 9.0 ms</title></rect>
+<rect x="453" y="138" width="15" height="26" rx="2" fill="#0f4a96"><title>layer 23, rank 3: experts took 18.7 ms, then waited 0.8 ms</title></rect>
+<rect x="470" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 24, rank 3: experts took 17.2 ms, then waited 0.1 ms</title></rect>
+<rect x="487" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 25, rank 3: experts took 17.1 ms, then waited 0.0 ms</title></rect>
+<rect x="504" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 26, rank 3: experts took 17.1 ms, then waited 0.3 ms</title></rect>
+<rect x="521" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 27, rank 3: experts took 17.5 ms, then waited 0.3 ms</title></rect>
+<rect x="538" y="138" width="15" height="26" rx="2" fill="#1b64be"><title>layer 28, rank 3: experts took 17.0 ms, then waited 1.3 ms</title></rect>
+<rect x="555" y="138" width="15" height="26" rx="2" fill="#1b64be"><title>layer 29, rank 3: experts took 17.3 ms, then waited 1.3 ms</title></rect>
+<rect x="572" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 30, rank 3: experts took 17.9 ms, then waited 0.0 ms</title></rect>
+<rect x="589" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 31, rank 3: experts took 18.3 ms, then waited 0.0 ms</title></rect>
+<rect x="606" y="138" width="15" height="26" rx="2" fill="#1b64be"><title>layer 32, rank 3: experts took 16.9 ms, then waited 1.1 ms</title></rect>
+<rect x="623" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 33, rank 3: experts took 18.0 ms, then waited 0.0 ms</title></rect>
+<rect x="640" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 34, rank 3: experts took 17.6 ms, then waited 0.2 ms</title></rect>
+<rect x="657" y="138" width="15" height="26" rx="2" fill="#1a271e"><title>layer 35, rank 3: experts took 17.8 ms, then waited 0.0 ms</title></rect>
+<text x="684" y="155.0" fill="#c9e7cf" font-size="12">43 ms</text>
+<text x="69.5" y="182" fill="#8aa892" font-size="11" text-anchor="middle">0</text>
+<text x="154.5" y="182" fill="#8aa892" font-size="11" text-anchor="middle">5</text>
+<text x="239.5" y="182" fill="#8aa892" font-size="11" text-anchor="middle">10</text>
+<text x="324.5" y="182" fill="#8aa892" font-size="11" text-anchor="middle">15</text>
+<text x="409.5" y="182" fill="#8aa892" font-size="11" text-anchor="middle">20</text>
+<text x="494.5" y="182" fill="#8aa892" font-size="11" text-anchor="middle">25</text>
+<text x="579.5" y="182" fill="#8aa892" font-size="11" text-anchor="middle">30</text>
+<text x="664.5" y="182" fill="#8aa892" font-size="11" text-anchor="middle">35</text>
+<text x="368" y="202" fill="#8aa892" font-size="11" text-anchor="middle">MoE layer</text>
+</svg>
+</div>
+        <figcaption>Figure 4: per-layer wait for the slowest rank, DP4 + EP, prefill 8k, mean of 9 steps. Hover a cell for the expert time and the wait. TP4 waits 0.01–0.05 ms in every layer.</figcaption>
+      </figure>
+      <p>
+        That explained it. Rank 3 is the slowest over the whole step, but in 10 of the 36 layers some
+        other rank is slower, so it still waits 43 ms per step. In some layers one rank finishes its
+        experts in 7 ms while the others need 18. Averaged per layer:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Per MoE layer, prefill 8k (ms)</th><th class="num">Transfer</th><th class="num">Wait for slowest rank</th></tr></thead>
+          <tbody>
+            <tr><td>TP4 (2 all-reduces, INT4)</td><td class="num">0.74</td><td class="num">0.01–0.05</td></tr>
+            <tr><td>DP4 + EP (all-gather + reduce-scatter, BF16)</td><td class="num">1.52–1.55</td><td class="num">1.19–2.84</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-caption">Table 5: range across the 4 ranks.</p>
+      <p>
+        So EP's communication cost is two things. The transfer itself is 2× TP4, since TP4 sends INT4 and
+        EP sends BF16. On top of that, the wait for the slowest rank is as big as the transfer.
+      </p>
+
+      <h3>Why are the ranks unbalanced?</h3>
+      <p>
+        Without EPLB, expert <code>e</code> lives on rank <code>e // 32</code>. I replayed the same prompts
+        on a server that returns routed experts, and counted how many tokens landed on each rank. Over
+        a whole request it looks fine: 25%, 23%, 22% and 29.5% of the expert work. But the collective runs
+        per layer, and per layer the busiest rank gets 1.64× the average (up to 2.3×). Every layer waits
+        for its own worst rank, and the per-request averages hide that completely.
+      </p>
+
+      <h3>Why is the same expert work 3× slower?</h3>
+      <p>
+        TP4 runs 128 experts at a quarter width. EP runs 32 experts at full width. Same FLOPs, different
+        shape, so my guess was that the kernel just liked one shape better. I wrote a small vLLM plugin
+        to dump the real layer-0 weights and kernel inputs from both running servers, then replayed
+        <code>moe_gemm_a16w4</code> on its own:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">Tokens</th><th class="num">TP4 shape</th><th class="num">EP shape, no EP code</th><th class="num">Real EP path</th><th class="num">EP path, swizzle off</th></tr></thead>
+          <tbody>
+            <tr><td class="num">64</td><td class="num">0.19</td><td class="num">0.20</td><td class="num">0.56</td><td class="num">0.20</td></tr>
+            <tr><td class="num">256</td><td class="num">0.23</td><td class="num">0.24</td><td class="num">0.63</td><td class="num">0.24</td></tr>
+            <tr><td class="num">4,096</td><td class="num">1.77</td><td class="num">1.70</td><td class="num">5.76</td><td class="num">1.75</td></tr>
+            <tr><td class="num">16,384</td><td class="num">4.94</td><td class="num">4.90</td><td class="num">15.82</td><td class="num">4.81</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-caption">Table 6: one MoE layer (gate_up + down), ms, one MI325X, real weights, rank 0.</p>
+      <p>
+        The shape was innocent: columns 2 and 3 are equal. Only the real EP code path is slow, and the
+        thing it adds is an expert map. With an expert map, the routing metadata stays global, so the
+        kernel launches tiles for all 128 experts, and tiles for another rank's experts just return.
+        Then <code>xcd_swizzle</code> gives each of the 8 XCDs (the chiplets on an MI325X) one
+        contiguous eighth of the tile list:
+      </p>
+      <figure>
+        <div class="fig-scroll"><svg viewBox="0 0 760 468" width="100%" role="img" aria-label="Diagram: with XCD swizzle on, all real MoE tiles of EP rank 0 land on 2 of 8 XCDs; with swizzle off they spread over all 8" font-family="Monaco, Menlo, JetBrains Mono, monospace">
+<text x="29.5" y="22" fill="#c9e7cf" font-size="13" font-weight="700">Kernel grid on EP rank 0: tiles for all 128 experts, in expert order</text>
+<rect x="29.5" y="36" width="19" height="19" rx="3" fill="#e76624"/>
+<rect x="51.5" y="36" width="19" height="19" rx="3" fill="#e76624"/>
+<rect x="73.5" y="36" width="19" height="19" rx="3" fill="#e76624"/>
+<rect x="95.5" y="36" width="19" height="19" rx="3" fill="#e76624"/>
+<rect x="117.5" y="36" width="19" height="19" rx="3" fill="#e76624"/>
+<rect x="139.5" y="36" width="19" height="19" rx="3" fill="#e76624"/>
+<rect x="161.5" y="36" width="19" height="19" rx="3" fill="#e76624"/>
+<rect x="183.5" y="36" width="19" height="19" rx="3" fill="#e76624"/>
+<rect x="205.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="227.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="249.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="271.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="293.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="315.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="337.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="359.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="381.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="403.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="425.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="447.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="469.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="491.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="513.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="535.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="557.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="579.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="601.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="623.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="645.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="667.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="689.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<rect x="711.5" y="36" width="19" height="19" rx="3" fill="#26352b"/>
+<path d="M29.5,63 v6 H202.5 v-6" fill="none" stroke="#8aa892" stroke-width="1"/>
+<text x="29.5" y="87" fill="#c9e7cf" font-size="12">experts 0–31</text>
+<text x="29.5" y="102" fill="#8aa892" font-size="11">local: real work</text>
+<path d="M205.5,63 v6 H730.5 v-6" fill="none" stroke="#8aa892" stroke-width="1"/>
+<text x="468.0" y="87" fill="#c9e7cf" font-size="12" text-anchor="middle">experts 32–127</text>
+<text x="468.0" y="102" fill="#8aa892" font-size="11" text-anchor="middle">live on other ranks: each tile exits at once</text>
+<text x="29.5" y="146" fill="#c9e7cf" font-size="13" font-weight="700">Stock: xcd_swizzle = 8</text>
+<text x="29.5" y="164" fill="#8aa892" font-size="11">each XCD gets a contiguous 1/8 of the grid</text>
+<rect x="29.5" y="176" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="69.8" y="194" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 0</text>
+<rect x="35.8" y="206" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 0 (experts 0–3)</title></rect>
+<rect x="53.8" y="206" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 1 (experts 4–7)</title></rect>
+<rect x="71.8" y="206" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 2 (experts 8–11)</title></rect>
+<rect x="89.8" y="206" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 3 (experts 12–15)</title></rect>
+<rect x="118.1" y="176" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="158.4" y="194" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 1</text>
+<rect x="124.4" y="206" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 4 (experts 16–19)</title></rect>
+<rect x="142.4" y="206" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 5 (experts 20–23)</title></rect>
+<rect x="160.4" y="206" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 6 (experts 24–27)</title></rect>
+<rect x="178.4" y="206" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 7 (experts 28–31)</title></rect>
+<rect x="206.8" y="176" width="80.625" height="62" rx="6" fill="#111a14" stroke="#3a5242" stroke-width="1"/>
+<text x="247.1" y="194" fill="#5d7a65" font-size="11" text-anchor="middle">XCD 2</text>
+<rect x="213.1" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 8 (experts 32–35)</title></rect>
+<rect x="231.1" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 9 (experts 36–39)</title></rect>
+<rect x="249.1" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 10 (experts 40–43)</title></rect>
+<rect x="267.1" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 11 (experts 44–47)</title></rect>
+<rect x="295.4" y="176" width="80.625" height="62" rx="6" fill="#111a14" stroke="#3a5242" stroke-width="1"/>
+<text x="335.7" y="194" fill="#5d7a65" font-size="11" text-anchor="middle">XCD 3</text>
+<rect x="301.7" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 12 (experts 48–51)</title></rect>
+<rect x="319.7" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 13 (experts 52–55)</title></rect>
+<rect x="337.7" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 14 (experts 56–59)</title></rect>
+<rect x="355.7" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 15 (experts 60–63)</title></rect>
+<rect x="384.0" y="176" width="80.625" height="62" rx="6" fill="#111a14" stroke="#3a5242" stroke-width="1"/>
+<text x="424.3" y="194" fill="#5d7a65" font-size="11" text-anchor="middle">XCD 4</text>
+<rect x="390.3" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 16 (experts 64–67)</title></rect>
+<rect x="408.3" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 17 (experts 68–71)</title></rect>
+<rect x="426.3" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 18 (experts 72–75)</title></rect>
+<rect x="444.3" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 19 (experts 76–79)</title></rect>
+<rect x="472.6" y="176" width="80.625" height="62" rx="6" fill="#111a14" stroke="#3a5242" stroke-width="1"/>
+<text x="512.9" y="194" fill="#5d7a65" font-size="11" text-anchor="middle">XCD 5</text>
+<rect x="478.9" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 20 (experts 80–83)</title></rect>
+<rect x="496.9" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 21 (experts 84–87)</title></rect>
+<rect x="514.9" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 22 (experts 88–91)</title></rect>
+<rect x="532.9" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 23 (experts 92–95)</title></rect>
+<rect x="561.2" y="176" width="80.625" height="62" rx="6" fill="#111a14" stroke="#3a5242" stroke-width="1"/>
+<text x="601.6" y="194" fill="#5d7a65" font-size="11" text-anchor="middle">XCD 6</text>
+<rect x="567.6" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 24 (experts 96–99)</title></rect>
+<rect x="585.6" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 25 (experts 100–103)</title></rect>
+<rect x="603.6" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 26 (experts 104–107)</title></rect>
+<rect x="621.6" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 27 (experts 108–111)</title></rect>
+<rect x="649.9" y="176" width="80.625" height="62" rx="6" fill="#111a14" stroke="#3a5242" stroke-width="1"/>
+<text x="690.2" y="194" fill="#5d7a65" font-size="11" text-anchor="middle">XCD 7</text>
+<rect x="656.2" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 28 (experts 112–115)</title></rect>
+<rect x="674.2" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 29 (experts 116–119)</title></rect>
+<rect x="692.2" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 30 (experts 120–123)</title></rect>
+<rect x="710.2" y="206" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 31 (experts 124–127)</title></rect>
+<text x="29.5" y="260" fill="#c9e7cf" font-size="12">→ 2 of 8 XCDs do all the work. MoE kernel 2.0–3.3× slower than TP4.</text>
+<text x="29.5" y="308" fill="#c9e7cf" font-size="13" font-weight="700">Patched: xcd_swizzle = 1 when an expert map is set</text>
+<text x="29.5" y="326" fill="#8aa892" font-size="11">tiles go round-robin across XCDs</text>
+<rect x="29.5" y="338" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="69.8" y="356" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 0</text>
+<rect x="35.8" y="368" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 0 (experts 0–3)</title></rect>
+<rect x="53.8" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 8 (experts 32–35)</title></rect>
+<rect x="71.8" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 16 (experts 64–67)</title></rect>
+<rect x="89.8" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 24 (experts 96–99)</title></rect>
+<rect x="118.1" y="338" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="158.4" y="356" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 1</text>
+<rect x="124.4" y="368" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 1 (experts 4–7)</title></rect>
+<rect x="142.4" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 9 (experts 36–39)</title></rect>
+<rect x="160.4" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 17 (experts 68–71)</title></rect>
+<rect x="178.4" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 25 (experts 100–103)</title></rect>
+<rect x="206.8" y="338" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="247.1" y="356" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 2</text>
+<rect x="213.1" y="368" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 2 (experts 8–11)</title></rect>
+<rect x="231.1" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 10 (experts 40–43)</title></rect>
+<rect x="249.1" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 18 (experts 72–75)</title></rect>
+<rect x="267.1" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 26 (experts 104–107)</title></rect>
+<rect x="295.4" y="338" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="335.7" y="356" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 3</text>
+<rect x="301.7" y="368" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 3 (experts 12–15)</title></rect>
+<rect x="319.7" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 11 (experts 44–47)</title></rect>
+<rect x="337.7" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 19 (experts 76–79)</title></rect>
+<rect x="355.7" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 27 (experts 108–111)</title></rect>
+<rect x="384.0" y="338" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="424.3" y="356" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 4</text>
+<rect x="390.3" y="368" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 4 (experts 16–19)</title></rect>
+<rect x="408.3" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 12 (experts 48–51)</title></rect>
+<rect x="426.3" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 20 (experts 80–83)</title></rect>
+<rect x="444.3" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 28 (experts 112–115)</title></rect>
+<rect x="472.6" y="338" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="512.9" y="356" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 5</text>
+<rect x="478.9" y="368" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 5 (experts 20–23)</title></rect>
+<rect x="496.9" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 13 (experts 52–55)</title></rect>
+<rect x="514.9" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 21 (experts 84–87)</title></rect>
+<rect x="532.9" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 29 (experts 116–119)</title></rect>
+<rect x="561.2" y="338" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="601.6" y="356" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 6</text>
+<rect x="567.6" y="368" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 6 (experts 24–27)</title></rect>
+<rect x="585.6" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 14 (experts 56–59)</title></rect>
+<rect x="603.6" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 22 (experts 88–91)</title></rect>
+<rect x="621.6" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 30 (experts 120–123)</title></rect>
+<rect x="649.9" y="338" width="80.625" height="62" rx="6" fill="#111a14" stroke="#e76624" stroke-width="1.5"/>
+<text x="690.2" y="356" fill="#c9e7cf" font-size="11" text-anchor="middle">XCD 7</text>
+<rect x="656.2" y="368" width="14" height="14" rx="2.5" fill="#e76624"><title>tile group 7 (experts 28–31)</title></rect>
+<rect x="674.2" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 15 (experts 60–63)</title></rect>
+<rect x="692.2" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 23 (experts 92–95)</title></rect>
+<rect x="710.2" y="368" width="14" height="14" rx="2.5" fill="#26352b"><title>tile group 31 (experts 124–127)</title></rect>
+<text x="29.5" y="422" fill="#c9e7cf" font-size="12">→ all 8 XCDs share the work. Same speed as TP4, bitwise-identical output.</text>
+</svg>
+</div>
+        <figcaption>Figure 5: tile-to-XCD mapping on EP rank 0. Each square is 4 experts' worth of tiles.</figcaption>
+      </figure>
+      <p>
+        A rank's own experts are one contiguous quarter of the list, so all the real work landed on 2 of
+        the 8 XCDs. The other six spent the kernel launching tiles that exit immediately. Turning the
+        swizzle off when an expert map is set (last column of Table 6) makes the EP path as fast as TP4.
+        The output is bitwise identical. I prepared the change as a 7-line patch for AITER.
+      </p>
+      <figure>
+        <div class="fig-scroll"><svg viewBox="0 0 760 230" width="100%" role="img" aria-label="Prefill throughput for 60 prompts of 8k tokens on 4 MI325X GPUs, four engine configurations" font-family="Monaco, Menlo, JetBrains Mono, monospace">
+<line x1="210.0" x2="210.0" y1="16" y2="184" stroke="#1e2b22"/>
+<text x="210.0" y="200" fill="#8aa892" font-size="11" text-anchor="middle">0K</text>
+<line x1="351.5" x2="351.5" y1="16" y2="184" stroke="#1e2b22"/>
+<text x="351.5" y="200" fill="#8aa892" font-size="11" text-anchor="middle">20K</text>
+<line x1="493.1" x2="493.1" y1="16" y2="184" stroke="#1e2b22"/>
+<text x="493.1" y="200" fill="#8aa892" font-size="11" text-anchor="middle">40K</text>
+<line x1="634.6" x2="634.6" y1="16" y2="184" stroke="#1e2b22"/>
+<text x="634.6" y="200" fill="#8aa892" font-size="11" text-anchor="middle">60K</text>
+<text x="200" y="41.0" fill="#c9e7cf" font-size="12" text-anchor="end">TP4</text>
+<path d="M210.0,26.0 L637.1,26.0 Q641.1,26.0 641.1,30.0 L641.1,44.0 Q641.1,48.0 637.1,48.0 L210.0,48.0 Z" fill="#338ced"><title>TP4: 60,919 tok/s (1.00x TP4)</title></path>
+<text x="649.1" y="41.0" fill="#c9e7cf" font-size="12">1.00x</text>
+<text x="200" y="83.0" fill="#c9e7cf" font-size="12" text-anchor="end">DP4, no EP</text>
+<path d="M210.0,68.0 L586.5,68.0 Q590.5,68.0 590.5,72.0 L590.5,86.0 Q590.5,90.0 586.5,90.0 L210.0,90.0 Z" fill="#338ced"><title>DP4, no EP: 53,763 tok/s (0.88x TP4)</title></path>
+<text x="598.5" y="83.0" fill="#c9e7cf" font-size="12">0.88x</text>
+<text x="200" y="125.0" fill="#c9e7cf" font-size="12" text-anchor="end">DP4 + EP, patched kernel</text>
+<path d="M210.0,110.0 L494.5,110.0 Q498.5,110.0 498.5,114.0 L498.5,128.0 Q498.5,132.0 494.5,132.0 L210.0,132.0 Z" fill="#338ced"><title>DP4 + EP, patched kernel: 40,767 tok/s (0.67x TP4)</title></path>
+<text x="506.5" y="125.0" fill="#c9e7cf" font-size="12">0.67x</text>
+<text x="200" y="167.0" fill="#c9e7cf" font-size="12" text-anchor="end">DP4 + EP, stock</text>
+<path d="M210.0,152.0 L367.0,152.0 Q371.0,152.0 371.0,156.0 L371.0,170.0 Q371.0,174.0 367.0,174.0 L210.0,174.0 Z" fill="#338ced"><title>DP4 + EP, stock: 22,751 tok/s (0.37x TP4)</title></path>
+<text x="379.0" y="167.0" fill="#c9e7cf" font-size="12">0.37x</text>
+<line x1="210" x2="210" y1="16" y2="184" stroke="#3a5242"/>
+<text x="440.0" y="222" fill="#8aa892" font-size="11" text-anchor="middle">prefill tokens/s, total over 4 GPUs · label: relative to TP4</text>
+</svg>
+</div>
+        <figcaption>Figure 6: prefill throughput, 60 × 8k prompts, 4× MI325X, relative to a TP4 rerun (60.9K tok/s). Decode for batch ≥ 8 also got 1.3–1.8× faster.</figcaption>
+      </figure>
+
+      <h3>What's still left?</h3>
+      <p>
+        Even patched, DP + EP trails TP4 by about a third on prefill. Besides the BF16 transfer and the
+        per-layer wait above, two more things showed up:
+      </p>
+      <ul>
+        <li>
+          <strong>Dummy passes.</strong> At batch 1, the profiler on ranks 1–3 never stopped after 20 steps.
+          They had no requests, but every MoE layer is a collective, so they kept running empty forward
+          passes to take part: 1,866 of them in 17 s. Each one cost 9.1 ms, against 9.6 ms for the real one,
+          and 4.2 ms of that was waiting for rank 0. One user keeps all four GPUs busy.
+        </li>
+        <li>
+          <strong>DP routing.</strong> I saw this in the DP4 runs without EP, but it hits any DP setup. In one 8 × 64k burst, the router sent 2, 2, 1 and 3 requests to the ranks.
+          Rank 3 got 1.55× the average tokens, and the burst ended when rank 3 did. That run reached 0.73× of
+          TP4; a balanced run reached 0.89×.
+        </li>
+      </ul>
+      <p>
+        As a control, I ran DP4 <em>without</em> EP. vLLM then gives each rank a quarter of the width of
+        all 128 experts, the way TP does. Every rank does the same work, the per-layer wait drops to
+        0.02–0.06 ms, and only the BF16 transfer is left (1.33 ms per layer, 1.8× TP4). That engine matches TP4
+        decode at 8k with batch ≥ 256 and reaches 0.88× on prefill. On this box the order is TP4, then DP4,
+        then DP4 + EP. EP will need EPLB and a better all-to-all backend before it can win, and that's
+        for part 2.
+      </p>
+
+      <h2 id="block">5. Does KV block size matter?</h2>
+      <p>
+        I expected block size to affect fragmentation and prefix-cache hits, and not much else. Then
+        block 16 came back with ITL p50 19% worse at 64k context, and only 3–4% worse at 9k.
+      </p>
+      <p>
+        ITL p99 hadn't moved, so prefill stalls weren't the cause. Since the loss grew with context
+        length, decode attention was the likely suspect. The AITER config for unified attention sets
+        <code>TILE_SIZE = clamp(next_pow2(block_size), 1, 64)</code>, so block 16 means 16-token KV tiles
+        and 4× the loop iterations. A microbenchmark of one full-attention layer at 66k context agreed:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>One layer, 66k context, 8 sequences</th><th class="num">p50</th></tr></thead>
+          <tbody>
+            <tr><td>Block 16</td><td class="num">1.50 ms</td></tr>
+            <tr><td>Block 16, tile forced to 64</td><td class="num">1.05 ms</td></tr>
+            <tr><td>Block 64</td><td class="num">0.88 ms</td></tr>
+            <tr><td>Block 256</td><td class="num">0.87 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-caption">Table 7: unified attention, one MI308X. The gap left at tile 64 is page gathering: each tile now spans 4 pages.</p>
+      <p>
+        With prefix caching, only full blocks get cached, so a big block can drop part of a shared
+        prefix. With a 700-token prefix, block 256 cut the hit rate from 65% to 48%. TTFT went up by only
+        20 ms at 8 users, though, because at most 255 tokens per request get recomputed. I leave the block
+        size at 64.
+      </p>
+
+      <h2 id="end">What I'd set today, and what I can't explain yet</h2>
+      <ul>
+        <li>Concurrency is set by the per-user speed target, not by throughput.</li>
+        <li><code>max_num_batched_tokens</code> between 8k and 16k.</li>
+        <li>The smallest TP that meets latency, then more replicas.</li>
+        <li>TP4 over DP4 + EP on this stack, at least until EPLB is tested.</li>
+        <li>Block size 64, prefix caching on.</li>
+      </ul>
+      <p>
+        Still open: some DP + EP decode steps at 64k / batch 256 take 120–515 ms instead of 53 ms, on all
+        ranks at once, and I don't know why. DP4 TTFT for a single request is 300 ms against 180 ms on TP4,
+        and the prefill chunk size isn't the reason. Every configuration ran once, so I treat differences
+        under about 5% as noise.
+      </p>
+      <p>
+        Part 2 covers HIP graph modes, FP8 KV cache, EPLB, prefill/decode disaggregation and scheduling.
+      </p>
+    </article>
+  </main>
+
+  <footer class="post-footer">
+    <a href="../blogs.html">← Back to blog</a>
+    <span>© Vinh Pham</span>
+  </footer>
+</body>
+</html>
